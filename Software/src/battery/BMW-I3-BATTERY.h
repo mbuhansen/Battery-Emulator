@@ -2,6 +2,7 @@
 #define BMW_I3_BATTERY_H
 
 #include <Arduino.h>
+#include <atomic>
 #include "../datalayer/datalayer.h"
 #include "../devboard/hal/hal.h"
 #include "BMW-I3-HTML.h"
@@ -116,6 +117,10 @@ class BmwI3Battery : public CanBattery {
     uint8_t data[SYM_DATA_MAX];
   };
   const SymDidRead& sym_read(uint8_t index) const { return sym_reads[index]; }
+
+  bool supports_uds_console() { return true; }
+  const char* queue_uds_request(const uint8_t* data, uint8_t len);
+  String uds_response_text();
   uint16_t cell_delta_mV() {
     return datalayer_battery->status.cell_max_voltage_mV - datalayer_battery->status.cell_min_voltage_mV;
   }
@@ -224,15 +229,31 @@ class BmwI3Battery : public CanBattery {
       {0xDFE2, "Last balancing (SYMMETRIERBAND)"},           {0xDDC9, "Last balancing duration (MAX_SYM_DAUER)"},
       {0xDDC6, "Balancing time classes (HISTO_SYM_DAUER)"},  {0xDDC7, "Cells balanced (HISTO_SYM_ZELLANZAHL)"},
       {0xDDC8, "Max SOC delta last 5 trips (SYM_DELTASOC)"}, {0x6516, "Balancing state (ST_SYM_MODUS)"}};
-  uint8_t sym_index = 0;       // entry of sym_reads being polled while cmdState is SYM_INFO
-  bool sym_rx_active = false;  // a multi-frame answer is being collected
-  bool sym_poll_due = true;    // read after startup and after offline balancing ends
+  uint8_t sym_index = 0;     // entry of sym_reads being polled while cmdState is SYM_INFO
+  bool sym_poll_due = true;  // read after startup and after offline balancing ends
   unsigned long sym_last_poll_ms = 0;
   static constexpr unsigned long SYM_POLL_INTERVAL_MS = 300000;  // and every 5 minutes
   CAN_frame BMW_6F1_SYM = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6F1, .data = {0x07, 0x03, 0x22, 0x00, 0x00}};
 
   void send_sym_request();
   void handle_sym_response(const CAN_frame& rx_frame);
+
+  // ISO-TP reassembly of the answers on 0x607 to our own requests (tester address 0xF1)
+  static constexpr uint8_t UDS_RX_MAX = 128;
+  uint8_t uds_rx[UDS_RX_MAX];
+  uint16_t uds_rx_length = 0;    // length the SME announced
+  uint16_t uds_rx_received = 0;  // bytes received, only the first UDS_RX_MAX are kept
+  bool uds_rx_active = false;    // a multi-frame answer is being collected
+  bool collect_uds_answer(const CAN_frame& rx_frame);
+
+  // UDS console: one request from the web page, sent in a 640 ms polling slot of its own
+  enum UdsConsoleState : uint8_t { UDS_IDLE, UDS_QUEUED, UDS_WAITING, UDS_DONE, UDS_NO_ANSWER };
+  std::atomic<uint8_t> uds_state{UDS_IDLE};
+  uint8_t uds_req[6];
+  uint8_t uds_req_len = 0;
+  uint8_t uds_answer[UDS_RX_MAX];
+  uint16_t uds_answer_length = 0;
+  CAN_frame BMW_6F1_UDS = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x6F1, .data = {0x07}};
 #endif  // SMALL_FLASH_DEVICE
 
   uint8_t increment_alive_counter(uint8_t counter);
@@ -249,10 +270,12 @@ class BmwI3Battery : public CanBattery {
     CELL_VOLTAGE_CELLNO_LAST,
     CLEAR_DTC,
     SYM_INFO,
+    UDS_CONSOLE,
     OFF
   };
 
   CmdState cmdState = SOC;
+  CmdState uds_resume_state = SOC;  // polling state to go on from after a UDS console request
 
   /* CAN messages from PT-CAN2 not needed to operate the battery
      0AA 105 13D 0BB 0AD 0A5 150 100 1A1 10E 153 197 429 1AA 12F 59A 2E3 2BE 211 2b3 3FD 2E8 2B7 29D 29C 29B 2C0 330
