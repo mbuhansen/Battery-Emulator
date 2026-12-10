@@ -121,3 +121,46 @@ String BmwI3HtmlRenderer::get_status_html() {
 
   return content;
 }
+
+#ifndef SMALL_FLASH_DEVICE
+// The balancing history gets a panel of its own, above the Start/Stop Balancing button. The
+// Erase DTC button that follows is moved out of it into a panel of its own again.
+String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
+  String content;
+  if (strcmp(identifier, "startBalancing") == 0 || strcmp(identifier, "endBalancing") == 0) {
+    content.reserve(2048);
+    content += "</div><div class='battery-panel'><h3>Balancing</h3>";
+    content += "<h4>Cell delta now: " + String(batt.cell_delta_mV()) + " mV</h4>";
+    content +=
+        "<p style='color:#bbb;'>Balancing history from the BMS, read after startup, after offline balancing "
+        "and every 5 minutes. Raw bytes, not decoded yet.</p>";
+    char hex[8];
+    for (uint8_t i = 0; i < BmwI3Battery::SYM_DID_COUNT; i++) {
+      const BmwI3Battery::SymDidRead& r = batt.sym_read(i);
+      snprintf(hex, sizeof(hex), "%04X", r.did);
+      content += "<h4>" + String(r.name) + " 0x" + String(hex) + ": ";
+      if (r.read_ms == 0) {
+        content += "Not read yet";
+      } else if (r.nrc) {
+        snprintf(hex, sizeof(hex), "%02X", r.nrc);
+        content += "Negative response 0x" + String(hex);
+      } else {
+        content += "<span style='font-family:monospace;'>";
+        for (uint8_t j = 0; j < r.stored; j++) {
+          snprintf(hex, sizeof(hex), "%02X ", r.data[j]);
+          content += hex;
+        }
+        content += "</span>(" + String(r.length) + " bytes";
+        if (r.stored < r.length) {
+          content += ", first " + String(r.stored) + " shown";
+        }
+        content += ", " + String((millis() - r.read_ms) / 1000) + " s ago)";
+      }
+      content += "</h4>";
+    }
+  } else if (strcmp(identifier, "resetDTC") == 0) {
+    content += "</div><div class='battery-panel'>";
+  }
+  return content;
+}
+#endif  // SMALL_FLASH_DEVICE

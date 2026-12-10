@@ -324,8 +324,82 @@ void BmwI3Battery::end_balancing() {
   BMW_12F.data.u8[3] = BMW_12F_BYTE3_ACTIVE;  // Restore active state
   cmdState = SOC;
   battery_info_available = false;
+#ifndef SMALL_FLASH_DEVICE
+  sym_poll_due = true;  // read what the SME logged about the balancing it just did
+#endif
   set_event(EVENT_BALANCING_END, 0, battery_index);
 }
+
+#ifndef SMALL_FLASH_DEVICE
+void BmwI3Battery::send_sym_request() {
+  sym_rx_active = false;
+  BMW_6F1_SYM.data.u8[3] = sym_reads[sym_index].did >> 8;
+  BMW_6F1_SYM.data.u8[4] = sym_reads[sym_index].did & 0xFF;
+  transmit_can_frame(&BMW_6F1_SYM);
+}
+
+// Collects the answer to the 0x22 request of sym_reads[sym_index]. Frames from 0x607 carry the
+// tester address 0xF1 in byte 0, then a normal ISO-TP frame.
+void BmwI3Battery::handle_sym_response(const CAN_frame& rx_frame) {
+  const uint8_t* d = rx_frame.data.u8;
+  if (rx_frame.DLC < 3 || d[0] != 0xF1) {
+    return;
+  }
+  SymDidRead& r = sym_reads[sym_index];
+  const uint8_t did_hi = r.did >> 8;
+  const uint8_t did_lo = r.did & 0xFF;
+  uint8_t start;
+  switch (d[1] >> 4) {
+    case 0x0: {  // Single frame
+      const uint8_t len = d[1] & 0x0F;
+      if (len >= 3 && rx_frame.DLC >= 5 && d[2] == 0x7F) {
+        if (d[4] != 0x78) {  // 0x78 only means the answer is still coming
+          r.nrc = d[4];
+          r.read_ms = millis();
+        }
+        return;
+      }
+      if (len < 3 || rx_frame.DLC < 5 || d[2] != 0x62 || d[3] != did_hi || d[4] != did_lo) {
+        return;
+      }
+      r.length = len - 3;
+      start = 5;
+      sym_rx_active = false;
+      break;
+    }
+    case 0x1: {  // First frame
+      const uint16_t len = ((d[1] & 0x0F) << 8) | d[2];
+      if (len < 3 || rx_frame.DLC < 6 || d[3] != 0x62 || d[4] != did_hi || d[5] != did_lo) {
+        return;
+      }
+      r.length = len - 3;
+      start = 6;
+      sym_rx_active = true;
+      transmit_can_frame(&BMW_6F1_CONTINUE);  // flow control: send the rest
+      break;
+    }
+    case 0x2:  // Consecutive frame
+      if (!sym_rx_active) {
+        return;
+      }
+      start = 2;
+      break;
+    default:
+      return;
+  }
+  if (start != 2) {
+    r.stored = 0;
+    r.nrc = 0;
+  }
+  for (uint8_t i = start; i < rx_frame.DLC && r.stored < r.length && r.stored < SYM_DATA_MAX; i++) {
+    r.data[r.stored++] = d[i];
+  }
+  if (r.stored >= r.length || r.stored >= SYM_DATA_MAX) {
+    sym_rx_active = false;
+  }
+  r.read_ms = millis();
+}
+#endif  // SMALL_FLASH_DEVICE
 
 #ifndef SMALL_FLASH_DEVICE
 void BmwI3Battery::calculate_soc_havrla() {
@@ -871,6 +945,12 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
       battery_ID2 = rx_frame.data.u8[0];
       break;
     case 0x607:  //BMS - responses to message requests on 0x615
+#ifndef SMALL_FLASH_DEVICE
+      if (cmdState == SYM_INFO) {
+        handle_sym_response(rx_frame);
+        break;
+      }
+#endif
       if ((cmdState == CELL_VOLTAGE_CELLNO || cmdState == CELL_VOLTAGE_CELLNO_LAST) && (rx_frame.data.u8[0] == 0xF4)) {
         if (rx_frame.DLC == 6) {
           transmit_can_frame(&BMW_6F4_CELL_CONTINUE);  // tell battery to send the cellvoltage
@@ -1321,6 +1401,26 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
           }
           break;
         case CELL_VOLTAGE_CELLNO_LAST:
+#ifndef SMALL_FLASH_DEVICE
+          if (sym_poll_due || currentMillis - sym_last_poll_ms >= SYM_POLL_INTERVAL_MS) {
+            sym_index = 0;
+            send_sym_request();
+            cmdState = SYM_INFO;
+            break;
+          }
+#endif
+          transmit_can_frame(&BMW_6F1_SOC);
+          cmdState = SOC;
+          break;
+        case SYM_INFO:  // one balancing history read per 640 ms slot, then back to normal polling
+#ifndef SMALL_FLASH_DEVICE
+          if (++sym_index < SYM_DID_COUNT) {
+            send_sym_request();
+            break;
+          }
+          sym_poll_due = false;
+          sym_last_poll_ms = currentMillis;
+#endif
           transmit_can_frame(&BMW_6F1_SOC);
           cmdState = SOC;
           break;

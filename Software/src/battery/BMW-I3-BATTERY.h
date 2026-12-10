@@ -101,6 +101,24 @@ class BmwI3Battery : public CanBattery {
   uint32_t pack_resistance_mOhm() { return pack_resistance_uV_per_dA / 100; }
   // Voltage-based SOC estimate in pptt (0-10000)
   uint16_t SOC_havrla() { return soc_havrla_pptt; }
+
+  // Balancing history the SME keeps while the pack sleeps, read over UDS 0x22 after it wakes.
+  // The response layouts are not documented, so the payload is kept raw for decoding from logs.
+  static constexpr uint8_t SYM_DID_COUNT = 6;
+  static constexpr uint8_t SYM_DATA_MAX = 48;
+  struct SymDidRead {
+    uint16_t did;
+    const char* name;
+    uint16_t length;        // payload length the SME announced, without 0x62 and the DID
+    uint8_t stored;         // payload bytes kept in data, at most SYM_DATA_MAX
+    uint8_t nrc;            // negative response code of the last answer, 0 = positive answer
+    unsigned long read_ms;  // millis() of the last answer, 0 = not answered yet
+    uint8_t data[SYM_DATA_MAX];
+  };
+  const SymDidRead& sym_read(uint8_t index) const { return sym_reads[index]; }
+  uint16_t cell_delta_mV() {
+    return datalayer_battery->status.cell_max_voltage_mV - datalayer_battery->status.cell_min_voltage_mV;
+  }
 #endif  // SMALL_FLASH_DEVICE
 
   // Contactor-engagement watchdog state for the web UI
@@ -201,6 +219,20 @@ class BmwI3Battery : public CanBattery {
   void calculate_soc_havrla();
   uint16_t update_soc_report_whole_percent(uint16_t source_soc_pptt);
   void apply_havrla_power_limits();
+
+  SymDidRead sym_reads[SYM_DID_COUNT] = {
+      {0xDFE2, "Last balancing (SYMMETRIERBAND)"},           {0xDDC9, "Last balancing duration (MAX_SYM_DAUER)"},
+      {0xDDC6, "Balancing time classes (HISTO_SYM_DAUER)"},  {0xDDC7, "Cells balanced (HISTO_SYM_ZELLANZAHL)"},
+      {0xDDC8, "Max SOC delta last 5 trips (SYM_DELTASOC)"}, {0x6516, "Balancing state (ST_SYM_MODUS)"}};
+  uint8_t sym_index = 0;       // entry of sym_reads being polled while cmdState is SYM_INFO
+  bool sym_rx_active = false;  // a multi-frame answer is being collected
+  bool sym_poll_due = true;    // read after startup and after offline balancing ends
+  unsigned long sym_last_poll_ms = 0;
+  static constexpr unsigned long SYM_POLL_INTERVAL_MS = 300000;  // and every 5 minutes
+  CAN_frame BMW_6F1_SYM = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6F1, .data = {0x07, 0x03, 0x22, 0x00, 0x00}};
+
+  void send_sym_request();
+  void handle_sym_response(const CAN_frame& rx_frame);
 #endif  // SMALL_FLASH_DEVICE
 
   uint8_t increment_alive_counter(uint8_t counter);
@@ -216,6 +248,7 @@ class BmwI3Battery : public CanBattery {
     CELL_VOLTAGE_CELLNO,
     CELL_VOLTAGE_CELLNO_LAST,
     CLEAR_DTC,
+    SYM_INFO,
     OFF
   };
 
