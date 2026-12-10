@@ -340,7 +340,7 @@ static_assert(EVENT_CAN_BATTERY2_MISSING == EVENT_CAN_BATTERY_MISSING + 1 &&
 
 /* Returns the pack a battery specific event belongs to (1/2/3), or 0 when the event is not
    battery specific. Derived from the enum, so it cannot disagree with the event that was set. */
-static uint8_t event_battery_number(EVENTS_ENUM_TYPE event) {
+uint8_t event_battery_number(EVENTS_ENUM_TYPE event) {
   if (event < EVENT_BATTERY_FUSE || event > EVENT_CAN_BATTERY3_MISSING) {
     return 0;
   }
@@ -566,7 +566,8 @@ static String get_event_base_message(EVENTS_ENUM_TYPE event) {
       return "Contactor close commanded. The battery precharges and closes its contactors. Data: 1 = cancelled a "
              "pending open.";
     case EVENT_BYD_CONTACTOR_CLOSE_BLOCKED:
-      return "Contactor close blocked. Data bits: 1 = equipment stop, 2 = inverter denied, 4 = system fault.";
+      return "Contactor close blocked. Data bits: 1 = equipment stop, 2 = inverter denied (pack 2/3: or voltage not "
+             "matched yet), 4 = system fault.";
     case EVENT_BATTERY_SOC_RESET_SUCCESS:
       return "SOC reset routine was successful.";
     case EVENT_BATTERY_SOC_RESET_FAIL:

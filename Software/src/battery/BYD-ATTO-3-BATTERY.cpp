@@ -263,11 +263,15 @@ void BydAttoBattery::
     datalayer_battery->status.max_discharge_power_W = 0;
   }
 
-  // Pack-internal contactors: DC bus is live once the pack confirms the main contactor
-  // closed (same 0x344 bit7 feedback used to gate power above). Guarded so the GPIO
-  // contactor state machine stays authoritative when enabled.
-  if (!contactor_control_enabled) {
-    datalayer.system.status.dc_bus_live = (contactor_feedback & BMS_FEEDBACK_MAIN_CLOSED) != 0;
+  // Pack-internal contactors: report the 0x344 feedback (bit7 main closed, the same bit that gates
+  // power above). Pack 1 sets the DC bus live and the system contactor state, pack 2/3 its own
+  // state; skipped where GPIO contactor control owns the field.
+  if (contactor_feedback & BMS_FEEDBACK_MAIN_CLOSED) {
+    report_pack_contactor_state(PACK_CONTACTORS_CLOSED, true);
+  } else if (contactor_feedback & BMS_FEEDBACK_PRECHARGING) {
+    report_pack_contactor_state(PACK_CONTACTORS_CLOSING, true);
+  } else {
+    report_pack_contactor_state(PACK_CONTACTORS_OPEN, true);
   }
 
   datalayer_battery->status.total_discharged_battery_Wh = BMS_total_discharged_kwh * 1000;
@@ -307,9 +311,12 @@ void BydAttoBattery::
     datalayer_bydatto->SOC_dashboard = BMS_SOC;
     //Resolved voltage, not raw 0x438, so the page matches the main view when 0x438 is rejected
     datalayer_bydatto->pack_voltage_dV = datalayer_battery->status.voltage_dV;
+    const bool fresh_35E = (last_35E_ms != 0) && (static_cast<uint32_t>(millis() - last_35E_ms) < 3000);
+    datalayer_bydatto->hv_bus_voltage_dV = battery_hv_bus_voltage_dV;
+    datalayer_bydatto->hv_bus_voltage_valid = fresh_35E;
     datalayer_bydatto->insulation_ohm_per_volt = battery_insulation_ohm_per_volt;
     datalayer_bydatto->insulation_valid = battery_insulation_valid;
-    datalayer_bydatto->iso_status_valid = (last_35E_ms != 0) && ((millis() - last_35E_ms) < 3000);
+    datalayer_bydatto->iso_status_valid = fresh_35E;
     datalayer_bydatto->iso_measurement_active = battery_iso_measurement_active;
     datalayer_bydatto->dm_pack = dm_pack;
     memcpy(datalayer_bydatto->battery_temperatures, battery_daughterboard_temperatures,
@@ -518,9 +525,13 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       break;
     case 0x245:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.data.u8[0] == 0x01) {
-        battery_temperature_ambient = (rx_frame.data.u8[4] - 40);
+      if (rx_frame.data.u8[0] == 0x01) {  // mux 03 carries no checksum
+        if (rx_frame.data.u8[7] == computeBydChecksum(rx_frame.data.u8)) {
+          datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+          battery_temperature_ambient = (rx_frame.data.u8[4] - 40);
+        } else {
+          datalayer_battery->status.CAN_error_counter++;
+        }
       }
       break;
     case 0x286:
@@ -533,25 +544,27 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       break;
     case 0x344:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      lastContactorFeedbackMillis = millis();
-      // b0 reports pack mode; b1 bit 0x40 reports closing/precharge/running
-      if (!prechargeEdgeSeen && ((rx_frame.data.u8[0] & BMS_FEEDBACK_PRECHARGING) || (rx_frame.data.u8[1] & 0x40))) {
-        prechargeRampStartMillis = millis();  // BMS started precharging
-        prechargeEdgeSeen = true;
-      }
-      contactor_feedback = rx_frame.data.u8[0];
-      if (contactor_feedback & BMS_FEEDBACK_DM_PACK) {
-        dm_pack = true;
-      }
       if (rx_frame.data.u8[7] == computeBydChecksum(rx_frame.data.u8)) {
+        datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+        lastContactorFeedbackMillis = millis();
+        // b0 reports pack mode; b1 bit 0x40 reports closing/precharge/running
+        if (!prechargeEdgeSeen && ((rx_frame.data.u8[0] & BMS_FEEDBACK_PRECHARGING) || (rx_frame.data.u8[1] & 0x40))) {
+          prechargeRampStartMillis = millis();  // BMS started precharging
+          prechargeEdgeSeen = true;
+        }
+        contactor_feedback = rx_frame.data.u8[0];
+        if (contactor_feedback & BMS_FEEDBACK_DM_PACK) {
+          dm_pack = true;
+        }
         BMS_charge_state = rx_frame.data.u8[2] & 0x0F;
         BMS_charge_gun = (rx_frame.data.u8[5] >> 2) & 0x07;
+      } else {
+        datalayer_battery->status.CAN_error_counter++;
       }
       break;
     case 0x345:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.data.u8[7] == computeBydChecksum(rx_frame.data.u8)) {
+        datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
         BMS_allowed_discharge_power = (rx_frame.data.u8[1] << 8) | rx_frame.data.u8[0];  // 0.1kW, same as DID 0x000E
         BMS_allowed_charge_power = (rx_frame.data.u8[3] << 8) | rx_frame.data.u8[2];     // 0.1kW, same as DID 0x000A
       } else {
@@ -559,8 +572,8 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
     case 0x347:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.data.u8[7] == computeBydChecksum(rx_frame.data.u8)) {
+        datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
         chargeGrant = rx_frame.data.u8[1];
         // The BMS withdraws its grant about a second before it clears the charge flag: stop offering
         // current on that falling edge.
@@ -578,10 +591,11 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       break;
     case 0x35E:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       // b0 bit 0x80 = isolation measurement active (set = running, clear = disabled/idle)
       if (rx_frame.data.u8[7] == computeBydChecksum(rx_frame.data.u8)) {
+        datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
         battery_iso_measurement_active = (rx_frame.data.u8[0] & 0x80) != 0;
+        battery_hv_bus_voltage_dV = rx_frame.data.u8[3] | (static_cast<uint16_t>(rx_frame.data.u8[4]) << 8);
         last_35E_ms = millis();
       } else {
         datalayer_battery->status.CAN_error_counter++;
@@ -594,8 +608,8 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       break;
     case 0x438:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.data.u8[7] == computeBydChecksum(rx_frame.data.u8)) {
+        datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
         //b5..b6 is not pack voltage on every pack family (142S decodes to thousands of volts).
         //Only a resolution upgrade on 0x444, so adopt it once seen and the two agree.
         const uint16_t candidate_dV = (rx_frame.data.u8[6] << 8) | rx_frame.data.u8[5];
@@ -610,8 +624,8 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
     case 0x43A:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.data.u8[7] == computeBydChecksum(rx_frame.data.u8)) {
+        datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
         if (rx_frame.data.u8[0] > 0 && rx_frame.data.u8[0] <= MAX_AMOUNT_CELLS) {
           datalayer_battery->info.number_of_cells = rx_frame.data.u8[0];  //b0 = cells, b1 = modules
         }
@@ -625,22 +639,26 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       break;
     case 0x43C:
-      if (rx_frame.data.u8[0] == 0x00) {  //Mux
-        battery_daughterboard_temperatures[0] = (rx_frame.data.u8[1] - 40);
-        battery_daughterboard_temperatures[1] = (rx_frame.data.u8[2] - 40);
-        battery_daughterboard_temperatures[2] = (rx_frame.data.u8[3] - 40);
-        battery_daughterboard_temperatures[3] = (rx_frame.data.u8[4] - 40);
-        battery_daughterboard_temperatures[4] = (rx_frame.data.u8[5] - 40);
-        battery_daughterboard_temperatures[5] = (rx_frame.data.u8[6] - 40);
-      }
-      if (rx_frame.data.u8[0] == 0x01) {  //Mux
-        //Some packs have unpopulated modules at the end, (0xFF), we dont show those in webserver
-        battery_daughterboard_temperatures[6] = (rx_frame.data.u8[1] - 40);
-        battery_daughterboard_temperatures[7] = (rx_frame.data.u8[2] - 40);
-        battery_daughterboard_temperatures[8] = (rx_frame.data.u8[3] - 40);
-        battery_daughterboard_temperatures[9] = (rx_frame.data.u8[4] - 40);
-        battery_daughterboard_temperatures[10] = (rx_frame.data.u8[5] - 40);
-        battery_daughterboard_temperatures[11] = (rx_frame.data.u8[6] - 40);
+      if (rx_frame.data.u8[7] == computeBydChecksum(rx_frame.data.u8)) {
+        if (rx_frame.data.u8[0] == 0x00) {  //Mux
+          battery_daughterboard_temperatures[0] = (rx_frame.data.u8[1] - 40);
+          battery_daughterboard_temperatures[1] = (rx_frame.data.u8[2] - 40);
+          battery_daughterboard_temperatures[2] = (rx_frame.data.u8[3] - 40);
+          battery_daughterboard_temperatures[3] = (rx_frame.data.u8[4] - 40);
+          battery_daughterboard_temperatures[4] = (rx_frame.data.u8[5] - 40);
+          battery_daughterboard_temperatures[5] = (rx_frame.data.u8[6] - 40);
+        }
+        if (rx_frame.data.u8[0] == 0x01) {  //Mux
+          //Some packs have unpopulated modules at the end, (0xFF), we dont show those in webserver
+          battery_daughterboard_temperatures[6] = (rx_frame.data.u8[1] - 40);
+          battery_daughterboard_temperatures[7] = (rx_frame.data.u8[2] - 40);
+          battery_daughterboard_temperatures[8] = (rx_frame.data.u8[3] - 40);
+          battery_daughterboard_temperatures[9] = (rx_frame.data.u8[4] - 40);
+          battery_daughterboard_temperatures[10] = (rx_frame.data.u8[5] - 40);
+          battery_daughterboard_temperatures[11] = (rx_frame.data.u8[6] - 40);
+        }
+      } else {
+        datalayer_battery->status.CAN_error_counter++;
       }
       break;
     case 0x43D:  //Cellvoltage monitoring, 54 frames for 160cells
@@ -658,8 +676,8 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
     case 0x444:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.data.u8[7] == computeBydChecksum(rx_frame.data.u8)) {
+        datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
         battery_voltage = ((rx_frame.data.u8[1] & 0x0F) << 8) | rx_frame.data.u8[0];
         battery_current_dA = (int16_t)(((rx_frame.data.u8[3] << 8) | rx_frame.data.u8[2]) - 5000);
         lastCurrentSampleMillis = millis();
@@ -672,8 +690,8 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
     case 0x445:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.data.u8[7] == computeBydChecksum(rx_frame.data.u8)) {
+        datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
         // BMS estimate at the present charge current, FF FF when not charging
         BMS_charge_time_remaining_h = rx_frame.data.u8[2];
         BMS_charge_time_remaining_min = rx_frame.data.u8[3];
@@ -682,17 +700,21 @@ void BydAttoBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
     case 0x446:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       // Broadcast cell extrema summary (~1Hz), fresher than the UDS round-robin. b0/b4 = 1-based
       // min/max cell number (0-based on DM packs); min/max mV are 12-bit little-endian in b1:b2 / b5:b6.
-      BMS_min_cell_voltage_number = rx_frame.data.u8[0] + dm_pack;
-      BMS_lowest_cell_voltage_mV = rx_frame.data.u8[1] | ((rx_frame.data.u8[2] & 0x0F) << 8);
-      BMS_max_cell_voltage_number = rx_frame.data.u8[4] + dm_pack;
-      BMS_highest_cell_voltage_mV = rx_frame.data.u8[5] | ((rx_frame.data.u8[6] & 0x0F) << 8);
+      if (rx_frame.data.u8[7] == computeBydChecksum(rx_frame.data.u8)) {
+        datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+        BMS_min_cell_voltage_number = rx_frame.data.u8[0] + dm_pack;
+        BMS_lowest_cell_voltage_mV = rx_frame.data.u8[1] | ((rx_frame.data.u8[2] & 0x0F) << 8);
+        BMS_max_cell_voltage_number = rx_frame.data.u8[4] + dm_pack;
+        BMS_highest_cell_voltage_mV = rx_frame.data.u8[5] | ((rx_frame.data.u8[6] & 0x0F) << 8);
+      } else {
+        datalayer_battery->status.CAN_error_counter++;
+      }
       break;
     case 0x447:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.data.u8[7] == computeBydChecksum(rx_frame.data.u8)) {
+        datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
         BMS_min_temp_module_number = rx_frame.data.u8[0] + dm_pack;  // 1-based coldest sensor
         BMS_lowest_cell_temperature = (rx_frame.data.u8[1] - 40);
         BMS_max_temp_module_number = rx_frame.data.u8[2] + dm_pack;  // 1-based hottest sensor
@@ -1318,10 +1340,10 @@ void BydAttoBattery::transmit_charge_session(unsigned long currentMillis) {
 // payload states and confirms each move against 0x344 feedback. See the header for the states.
 void BydAttoBattery::handle_contactor_control(unsigned long currentMillis) {
   // Hold open on a fault, the equipment stop, or when the inverter withdraws permission (Solax/SMA
-  // gate closing until ready). Edge-trigger on the combined signal so the buttons and inverter
-  // can't fight; a held-open reason at boot keeps active-ack until 0x344 reports state.
-  bool contactorsAllowedClosed = !datalayer.system.info.equipment_stop_active &&
-                                 datalayer.system.status.inverter_allows_contactor_closing &&
+  // gate closing until ready). Pack 2/3 also waits for the parallel-battery voltage match. Edge-
+  // trigger on the combined signal so the buttons and inverter can't fight; a held-open reason at
+  // boot keeps active-ack until 0x344 reports state.
+  bool contactorsAllowedClosed = !datalayer.system.info.equipment_stop_active && pack_may_close_contactors() &&
                                  datalayer.system.status.system_status != FAULT;
   if (!contactorControlInitialized) {
     previousContactorsAllowedClosed = contactorsAllowedClosed;
@@ -1362,8 +1384,7 @@ void BydAttoBattery::handle_contactor_control(unsigned long currentMillis) {
   if (requestContactorClose) {
     requestContactorClose = false;
     if (!contactorsAllowedClosed) {
-      uint8_t reason = (datalayer.system.info.equipment_stop_active ? 1 : 0) |
-                       (!datalayer.system.status.inverter_allows_contactor_closing ? 2 : 0) |
+      uint8_t reason = (datalayer.system.info.equipment_stop_active ? 1 : 0) | (!pack_may_close_contactors() ? 2 : 0) |
                        (datalayer.system.status.system_status == FAULT ? 4 : 0);
       set_event(EVENT_BYD_CONTACTOR_CLOSE_BLOCKED, reason, battery_index);
     } else if (contactorState == CONTACTORS_AWAIT_ZERO_CURRENT) {
@@ -2198,7 +2219,7 @@ void BydAttoBattery::set_diag_request_id(uint32_t id) {
 void BydAttoBattery::setup(void) {  // Performs one time setup at startup
   strncpy(datalayer.system.info.battery_protocol, Name, 63);
   datalayer.system.info.battery_protocol[63] = '\0';
-  if (!contactor_control_enabled) {
+  if (battery_index == 1 && !contactor_control_enabled) {  // pack 1 owns the DC bus state
     datalayer.system.status.dc_bus_live = false;
   }
   datalayer_battery->info.chemistry = battery_chemistry_enum::LFP;

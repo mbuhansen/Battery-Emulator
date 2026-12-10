@@ -206,11 +206,21 @@ void ControllerCan::receive_can_frame(CAN_frame* rx_frame) {
       bool was_balancing = node.balancing;
       node.balancing = (rem_word & IU_NODE_REM_BALANCING_BIT) != 0;
       if (!was_balancing && node.balancing) {
-        // Balancing just started: start hold timer — BMW I3 opens its own contactor ~20s later.
-        // Controller will block contactor_allowed after BALANCING_HOLD_SECONDS (50s).
-        balancing_hold_seconds[node_id - 1] = BALANCING_HOLD_SECONDS;
-        logging.printf("Controller CAN: Node %d offline balancing started — contactor held for %us\n", node_id,
-                       BALANCING_HOLD_SECONDS);
+        if (node.contactor_engaged) {
+          // User balancing started during operation: start hold timer — BMW I3 opens its own contactor
+          // ~54s later. Controller will block contactor_allowed after BALANCING_HOLD_SECONDS (50s).
+          balancing_hold_seconds[node_id - 1] = BALANCING_HOLD_SECONDS;
+          logging.printf("Controller CAN: Node %d offline balancing started — contactor held for %us\n", node_id,
+                         BALANCING_HOLD_SECONDS);
+        } else {
+          // Balancing started with the contactor open: the battery goes to sleep (e.g. after the inverter
+          // opened). Remove its permission at once. While it reports balancing it is never re-allowed, and
+          // once it has woken up it must pass the normal voltage check again before it gets ALLOW.
+          balancing_hold_seconds[node_id - 1] = 0;
+          node.contactor_allowed = false;
+          logging.printf("Controller CAN: Node %d asleep (balancing with contactor open) — permission removed\n",
+                         node_id);
+        }
       }
       break;
     }
@@ -310,17 +320,21 @@ void ControllerCan::send_contactor_commands(unsigned long currentMillis) {
     frame.ID = IU_CONTROLLER_CONTACTOR_ID(node_id);
     frame.DLC = 2;  // [0] = command, [1] = CRC
     frame.ext_ID = false;
-    bool allow_command = node.contactor_allowed && datalayer.system.status.inverter_allows_contactor_closing &&
-                         !datalayer.system.info.equipment_stop_active;
-    frame.data.u8[0] = allow_command ? IU_CONTACTOR_ALLOW : IU_CONTACTOR_OPEN;
+    // Wake: the system wants the batteries. Sent to every node, independent of its own permission, so a
+    // sleeping battery can wake up and be voltage-checked again before it gets ALLOW.
+    bool wake_command =
+        datalayer.system.status.inverter_allows_contactor_closing && !datalayer.system.info.equipment_stop_active;
+    bool allow_command = node.contactor_allowed && wake_command;
+    frame.data.u8[0] =
+        (allow_command ? IU_CONTACTOR_ALLOW : IU_CONTACTOR_OPEN) | (wake_command ? IU_CONTACTOR_WAKE : 0);
     iu_crc_stamp(frame.ID, frame.data.u8, frame.DLC);
 
     if (last_contactor_command[i] != frame.data.u8[0]) {
       last_contactor_command[i] = frame.data.u8[0];
       logging.printf(
-          "Controller CAN: TX contactor cmd node %u -> %s (node_allowed=%u inverter_allow=%u estop=%u pack_allow=%u "
-          "online=%u)\n",
-          node_id, allow_command ? "ALLOW" : "OPEN", node.contactor_allowed ? 1 : 0,
+          "Controller CAN: TX contactor cmd node %u -> %s wake=%u (node_allowed=%u inverter_allow=%u estop=%u "
+          "pack_allow=%u online=%u)\n",
+          node_id, allow_command ? "ALLOW" : "OPEN", wake_command ? 1 : 0, node.contactor_allowed ? 1 : 0,
           datalayer.system.status.inverter_allows_contactor_closing ? 1 : 0,
           datalayer.system.info.equipment_stop_active ? 1 : 0,
           datalayer.system.status.battery_allows_contactor_closing ? 1 : 0, node.online ? 1 : 0);
@@ -357,51 +371,16 @@ void ControllerCan::update_values() {
     unsigned long elapsed_s = (millis() - _startup_begin_ms) / 1000UL;
     if (elapsed_s >= IU_STARTUP_GRACE_S) {
       _startup_grace_done = true;
-      uint16_t reference_voltage_dV = 0;
-      bool reference_found = false;
-      bool all_online_nodes_match = true;
-      uint8_t reference_node_id = 0;
-
       for (uint8_t i = 0; i < MAX_BATTERY_NODES; i++) {
-        const BATTERY_NODE_TYPE& node = datalayer.system.battery_nodes[i];
         voltage_diff_seconds[i] = 0;
-
-        if (!node.online || node.balancing || node.voltage_dV == 0) {
-          continue;
-        }
-
-        if (!reference_found) {
-          reference_voltage_dV = node.voltage_dV;
-          reference_node_id = i + 1;
-          reference_found = true;
-          continue;
-        }
-
-        uint16_t diff = (node.voltage_dV > reference_voltage_dV) ? (node.voltage_dV - reference_voltage_dV)
-                                                                 : (reference_voltage_dV - node.voltage_dV);
-        if (diff > VOLTAGE_DIFF_THRESHOLD_dV) {
-          all_online_nodes_match = false;
-        }
       }
-
-      if (reference_found) {
-        logging.printf("Controller CAN: Grace reference node %u at %u.%uV\n", reference_node_id,
-                       reference_voltage_dV / 10, reference_voltage_dV % 10);
-      }
-
-      if (reference_found && all_online_nodes_match) {
-        for (uint8_t i = 0; i < MAX_BATTERY_NODES; i++) {
-          BATTERY_NODE_TYPE& node = datalayer.system.battery_nodes[i];
-          if (node.online && !node.balancing && node.voltage_dV > 0 && node_identity_ok(i)) {
-            node.contactor_allowed = true;
-            logging.printf("Controller CAN: Grace done — Node %d contactor ALLOWED together (voltage %u.%uV)\n", i + 1,
-                           node.voltage_dV / 10, node.voltage_dV % 10);
-          }
-        }
-        logging.println("Controller CAN: Startup grace done — matched online nodes may close together");
-      } else {
-        logging.println("Controller CAN: Startup grace done — voltage safety now controls contactor permission");
-      }
+      // The bus is still empty, so check_node_voltage_safety() lets the first group close together
+      // in this same update: the highest pack plus every pack within VOLTAGE_DIFF_THRESHOLD_dV of it
+      // (see in_close_first_group). The rest join later by prejoin.
+      const uint16_t highest_dV = highest_close_first_voltage_dV();
+      logging.printf(
+          "Controller CAN: Startup grace done — packs within %u.%uV of the highest (%u.%uV) close together\n",
+          VOLTAGE_DIFF_THRESHOLD_dV / 10, VOLTAGE_DIFF_THRESHOLD_dV % 10, highest_dV / 10, highest_dV % 10);
     }
   }
 
@@ -663,6 +642,28 @@ bool ControllerCan::any_node_usable() const {
   return false;
 }
 
+bool ControllerCan::can_close_first(uint8_t idx) const {
+  const BATTERY_NODE_TYPE& node = datalayer.system.battery_nodes[idx];
+  return node.online && node.voltage_dV > 0 && !node.balancing && node_identity_ok(idx) &&
+         (node.fault_flags & IU_FAULT_ERROR_MASK) == 0 && node.status_stale_seconds <= IU_STATUS_STALE_SECONDS &&
+         join_revoke_cooldown_seconds[idx] == 0 && join_failed_attempts[idx] < JOIN_MAX_ATTEMPTS;
+}
+
+uint16_t ControllerCan::highest_close_first_voltage_dV() const {
+  uint16_t highest_dV = 0;
+  for (uint8_t i = 0; i < MAX_BATTERY_NODES; i++) {
+    if (can_close_first(i) && datalayer.system.battery_nodes[i].voltage_dV > highest_dV) {
+      highest_dV = datalayer.system.battery_nodes[i].voltage_dV;
+    }
+  }
+  return highest_dV;
+}
+
+bool ControllerCan::in_close_first_group(uint8_t idx, uint16_t highest_dV) const {
+  return highest_dV > 0 && can_close_first(idx) &&
+         (uint32_t)datalayer.system.battery_nodes[idx].voltage_dV + VOLTAGE_DIFF_THRESHOLD_dV >= highest_dV;
+}
+
 /** Mimics check_interconnect_available() logic from parallel_safety.cpp */
 void ControllerCan::check_node_voltage_safety(uint8_t idx) {
   BATTERY_NODE_TYPE& node = datalayer.system.battery_nodes[idx];
@@ -736,6 +737,22 @@ void ControllerCan::check_node_voltage_safety(uint8_t idx) {
     }
   }
 
+  // Empty bus: the first group may close together, so a pending join of another member of that
+  // group must not hold this one back. Anything else pending still does.
+  const uint16_t highest_dV = (reference_voltage_dV == 0) ? highest_close_first_voltage_dV() : 0;
+  const bool in_first_group = in_close_first_group(idx, highest_dV);
+  if (join_pending && in_first_group) {
+    join_pending = false;
+    for (uint8_t j = 0; j < MAX_BATTERY_NODES; j++) {
+      const BATTERY_NODE_TYPE& other = datalayer.system.battery_nodes[j];
+      if (j != idx && other.online && other.status_stale_seconds <= IU_STATUS_STALE_SECONDS &&
+          !other.contactor_engaged && other.contactor_allowed && !other.balancing &&
+          !in_close_first_group(j, highest_dV)) {
+        join_pending = true;
+      }
+    }
+  }
+
   if (!node.contactor_allowed &&
       (join_pending || join_revoke_cooldown_seconds[idx] > 0 || join_failed_attempts[idx] >= JOIN_MAX_ATTEMPTS)) {
     voltage_diff_seconds[idx] = 0;
@@ -744,12 +761,19 @@ void ControllerCan::check_node_voltage_safety(uint8_t idx) {
   }
 
   if (reference_voltage_dV == 0) {
-    // No reference available yet — allow this node to connect
+    // Empty bus: only the first group (see in_close_first_group) closes; the lower packs wait and
+    // join by prejoin on the next discharge.
     if (!node.contactor_allowed) {
+      if (!in_first_group) {
+        voltage_diff_seconds[idx] = 0;
+        reset_prejoin_state(idx);
+        return;
+      }
       node.contactor_allowed = true;
       voltage_diff_seconds[idx] = 0;
       reset_prejoin_state(idx);
-      logging.printf("Controller CAN: Node %d contactor ALLOWED (first node)\n", idx + 1);
+      logging.printf("Controller CAN: Node %d contactor ALLOWED (first group, highest %u.%uV)\n", idx + 1,
+                     highest_dV / 10, highest_dV % 10);
     }
     return;
   }

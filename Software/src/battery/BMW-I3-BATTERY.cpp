@@ -343,7 +343,7 @@ void BmwI3Battery::calculate_soc_havrla() {
   if (!cell_minmax_valid) {
     // Cell min/max not known yet; fall back to pack average
     cell_v_mV = avg_mV;
-  } else if (avg_mV > 3800) {
+  } else if (avg_mV > 3900) {
     cell_v_mV = cell_max;  // Near full, the most charged cell decides
   } else {
     cell_v_mV = cell_min;  // Near empty, the most discharged cell decides
@@ -610,10 +610,7 @@ void BmwI3Battery::update_values() {  //This function maps all the values fetche
     datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
     datalayer.system.status.system_status = STANDBY;
     // During balancing sleep, report contactors as open so an old engaged state is not latched.
-    datalayer.system.status.contactors_engaged = 0;
-    if (!contactor_control_enabled) {
-      datalayer.system.status.dc_bus_live = false;
-    }
+    report_pack_contactor_state(PACK_CONTACTORS_OPEN, true);
   }
 
   // Map internal balancing state to datalayer balancing_status
@@ -627,7 +624,7 @@ void BmwI3Battery::update_values() {  //This function maps all the values fetche
 
   if (!battery_awake) {
     if (datalayer_battery->status.offline_balancing) {
-      datalayer.system.status.contactors_engaged = 0;
+      report_pack_contactor_state(PACK_CONTACTORS_OPEN, true);
     }
     return;
   }
@@ -639,12 +636,12 @@ void BmwI3Battery::update_values() {  //This function maps all the values fetche
     // Enable: always use Havrla voltage-based SOC, reported in whole percent
     datalayer_battery->status.real_soc = update_soc_report_whole_percent(soc_havrla_pptt);
   } else if (user_selected_bmw_i3_soc_havrla == 1) {
-    // Auto: use Havrla if it differs from BMS SOC by more than 3% (300 pptt), reported in whole percent
+    // Auto: use Havrla if it differs from BMS SOC by more than 5% (500 pptt), reported in whole percent
     uint16_t bms_soc = battery_display_SOC * 50;
     int32_t diff = (int32_t)soc_havrla_pptt - (int32_t)bms_soc;
     if (diff < 0)
       diff = -diff;
-    datalayer_battery->status.real_soc = update_soc_report_whole_percent((diff > 300) ? soc_havrla_pptt : bms_soc);
+    datalayer_battery->status.real_soc = update_soc_report_whole_percent((diff > 500) ? soc_havrla_pptt : bms_soc);
   } else {
     // Disable: use BMS SOC
     datalayer_battery->status.real_soc = (battery_display_SOC * 50);
@@ -715,26 +712,18 @@ void BmwI3Battery::update_values() {  //This function maps all the values fetche
     clear_event(EVENT_CONTACTOR_WELDED, battery_index);
   }
 
-  // Map BMW I3 DC switch status to system datalayer
+  // Report the BMW I3 DC switch status for this pack (pack 1 also sets the DC bus live).
   // battery_status_disconnecting_switch: 0=open, 1=precharge ongoing, 2=contactors engaged, 3=invalid
   switch (battery_status_disconnecting_switch) {
-    case 0:  // Contactors open
-      datalayer.system.status.contactors_engaged = 0;
-      break;
     case 1:  // Precharge ongoing
-      datalayer.system.status.contactors_engaged = 3;
+      report_pack_contactor_state(PACK_CONTACTORS_CLOSING, true);
       break;
     case 2:  // Contactors engaged
-      datalayer.system.status.contactors_engaged = 1;
+      report_pack_contactor_state(PACK_CONTACTORS_CLOSED, true);
       break;
-    default:  // Invalid signal - treat as open
-      datalayer.system.status.contactors_engaged = 0;
+    default:  // 0 = open, 3 = invalid signal - treat as open
+      report_pack_contactor_state(PACK_CONTACTORS_OPEN, true);
       break;
-  }
-  // I3 drives its own DC switch, so DC is live once its contactors report engaged.
-  // Guarded so the GPIO contactor state machine stays authoritative when enabled.
-  if (!contactor_control_enabled) {
-    datalayer.system.status.dc_bus_live = (datalayer.system.status.contactors_engaged == 1);
   }
 }
 
@@ -1144,9 +1133,9 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
       } else if (startup_counter_contactor < 160) {
         startup_counter_contactor++;
         BMW_10B.data.u8[1] = 0x00;  // Keep contactors open during startup
-      } else if (contactor_closing_allowed && !(*contactor_closing_allowed)) {
+      } else if (!own_join_gate(contactor_closing_allowed)) {
         BMW_10B.data.u8[1] = 0x00;  // Keep contactors open - master (primary battery) not ready
-      } else if (datalayer.system.status.inverter_allows_contactor_closing) {
+      } else if (pack_may_close_contactors()) {
         BMW_10B.data.u8[1] = 0x10;  // Close contactors
       } else {
         BMW_10B.data.u8[1] = 0x00;  // Keep contactors open
