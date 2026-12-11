@@ -1,5 +1,6 @@
 [
-  {"code": 2224772, "dtc": "21F284", "l_dsc": "High voltage battery unit, cell supervision circuit: Safety circuit activated"},
   {"code": 2224154, "dtc": "21F01A", "l_dsc": "High voltage battery, cooling system: actuation of shutoff valve, line disconnected"},
-  {"code": 2224445, "dtc": "21F13D", "l_dsc": "High voltage battery, switch contactors: Switch-off after a fault"}
+  {"code": 2224291, "dtc": "21F0A3", "l_dsc": "SME: Crash flag active. The SME has detected a crash and disabled the high voltage battery until the flag is cleared"},
+  {"code": 2224445, "dtc": "21F13D", "l_dsc": "High voltage battery, switch contactors: Switch-off after a fault"},
+  {"code": 2224772, "dtc": "21F284", "l_dsc": "High voltage battery unit, cell supervision circuit: Safety circuit activated"}
 ]
