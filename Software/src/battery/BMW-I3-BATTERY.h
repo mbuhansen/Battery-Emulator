@@ -121,8 +121,8 @@ class BmwI3Battery : public CanBattery {
   uint16_t SOC_havrla() { return soc_havrla_pptt; }
 
   // Balancing history the SME keeps while the pack sleeps, read over UDS 0x22 after it wakes.
-  // The response layouts are not documented, so the payload is kept raw for decoding from logs.
-  static constexpr uint8_t SYM_DID_COUNT = 4;
+  // The response layouts are not documented; they were worked out from reads before and after a balancing.
+  static constexpr uint8_t SYM_DID_COUNT = 3;
   static constexpr uint8_t SYM_DATA_MAX = 48;
   struct SymDidRead {
     uint16_t did;
@@ -192,14 +192,15 @@ class BmwI3Battery : public CanBattery {
   void handle_contactor_release_answer();
 
   // 0xDFE2 SYMMETRIERBAND is left out: it answers 7F 22 72 after 5 s, also in the extended session.
-  SymDidRead sym_reads[SYM_DID_COUNT] = {{0xDDC9, "Last balancing duration (MAX_SYM_DAUER)"},
-                                         {0xDDC6, "Balancings in pack life (HISTO_SYM_DAUER)"},
-                                         {0xDDC8, "Max SOC delta last 5 trips (SYM_DELTASOC)"},
-                                         {0x6516, "Balancing state (ST_SYM_MODUS)"}};
-  uint8_t sym_index = 0;     // entry of sym_reads being polled while cmdState is SYM_INFO
-  bool sym_poll_due = true;  // read after startup and after offline balancing ends
-  unsigned long sym_last_poll_ms = 0;
-  static constexpr unsigned long SYM_POLL_INTERVAL_MS = 300000;  // and every 5 minutes
+  // 0x6516 ST_SYM_MODUS is left out too: it only ever answered 01.
+  SymDidRead sym_reads[SYM_DID_COUNT] = {{0xDDC9, "Last balancing durations"},     // MAX_SYM_DAUER
+                                         {0xDDC6, "Balancings in pack life"},      // HISTO_SYM_DAUER
+                                         {0xDDC8, "Max SOC delta last 5 trips"}};  // SYM_DELTASOC
+  uint8_t sym_index = 0;  // entry of sym_reads being polled while cmdState is SYM_INFO
+  // Read after startup and after offline balancing ends: the history cannot change while the pack runs.
+  // A round where a read got no answer is repeated.
+  bool sym_poll_due = true;
+  unsigned long sym_round_ms = 0;  // millis() when the current round started
   CAN_frame BMW_6F1_SYM = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6F1, .data = {0x07, 0x03, 0x22, 0x00, 0x00}};
   void send_sym_request();
   void handle_sym_response();
