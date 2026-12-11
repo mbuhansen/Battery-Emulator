@@ -1,6 +1,14 @@
 [
+  {"code": 132872, "dtc": "020708", "l_dsc": "SME: no current coding data stored (brand new)"},
+  {"code": 132875, "dtc": "02070B", "l_dsc": "SME: control unit is not encoded for the vehicle (wrong vehicle)"},
   {"code": 2224154, "dtc": "21F01A", "l_dsc": "High voltage battery, cooling system: actuation of shutoff valve, line disconnected"},
-  {"code": 2224291, "dtc": "21F0A3", "l_dsc": "SME: Crash flag active. The SME has detected a crash and disabled the high voltage battery until the flag is cleared"},
+  {"code": 2224291, "dtc": "21F0A3", "l_dsc": "SME: Crash flag active. The SME has detected a crash and disabled the high voltage battery until the flag is cleared with a BMW diagnostic tester"},
+  {"code": 2224355, "dtc": "21F0E3", "l_dsc": "High voltage electrical system: insulation resistance below threshold (fault)"},
+  {"code": 2224356, "dtc": "21F0E4", "l_dsc": "High voltage electrical system: insulation resistance below warning threshold"},
   {"code": 2224445, "dtc": "21F13D", "l_dsc": "High voltage battery, switch contactors: Switch-off after a fault"},
-  {"code": 2224772, "dtc": "21F284", "l_dsc": "High voltage battery unit, cell supervision circuit: Safety circuit activated"}
+  {"code": 2224448, "dtc": "21F140", "l_dsc": "High voltage battery, precharging: blocked due to high voltage electrical system overvoltage"},
+  {"code": 2224772, "dtc": "21F284", "l_dsc": "High voltage battery unit, cell supervision circuit: Safety circuit activated"},
+  {"code": 13292556, "dtc": "CAD40C", "l_dsc": "No message (terminals, 0x12F), receiver SME, transmitter BDC"},
+  {"code": 13292565, "dtc": "CAD415", "l_dsc": "Message (high voltage battery unit electronic disconnection switch command, 0x10B) missing, receiver SME, transmitter EME"},
+  {"code": 13292577, "dtc": "CAD421", "l_dsc": "No message (actual charging electronics data, 0x108), receiver SME, transmitter EME"}
 ]
