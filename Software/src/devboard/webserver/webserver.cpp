@@ -1253,6 +1253,64 @@ void init_webserver() {
         });
   }
 
+#ifndef SMALL_FLASH_DEVICE
+  // UDS console of the advanced battery page: PUT /udsRequest?battery=1&data=22DFE2 queues a request,
+  // GET /udsResponse?battery=1 tells how it went. Only for batteries that offer it.
+  auto uds_battery = [](AsyncWebServerRequest* request) -> Battery* {
+    String index = request->hasParam("battery") ? request->getParam("battery")->value() : String("1");
+    Battery* batt = index == "1" ? battery : index == "2" ? battery2 : index == "3" ? battery3 : nullptr;
+    return batt && batt->supports_uds_console() ? batt : nullptr;
+  };
+  def_route_with_auth("/udsRequest", server, HTTP_PUT, [uds_battery](AsyncWebServerRequest* request) {
+    Battery* batt = uds_battery(request);
+    if (!batt) {
+      return request->send(404, "text/plain", "This battery has no UDS console");
+    }
+    const String hex = request->hasParam("data") ? request->getParam("data")->value() : String();
+    uint8_t data[8];
+    uint8_t len = 0;
+    int nibble = -1;
+    for (size_t i = 0; i < hex.length(); i++) {
+      const char c = hex[i];
+      int v;
+      if (c >= '0' && c <= '9') {
+        v = c - '0';
+      } else if (c >= 'a' && c <= 'f') {
+        v = c - 'a' + 10;
+      } else if (c >= 'A' && c <= 'F') {
+        v = c - 'A' + 10;
+      } else if (c == ' ') {
+        continue;
+      } else {
+        return request->send(400, "text/plain", "Only hex digits and spaces");
+      }
+      if (nibble < 0) {
+        nibble = v;
+      } else if (len < sizeof(data)) {
+        data[len++] = (nibble << 4) | v;
+        nibble = -1;
+      } else {
+        return request->send(400, "text/plain", "A request is 1 to 6 bytes");
+      }
+    }
+    if (nibble >= 0) {
+      return request->send(400, "text/plain", "Odd number of hex digits");
+    }
+    const char* refused = batt->queue_uds_request(data, len);
+    if (refused) {
+      return request->send(400, "text/plain", refused);
+    }
+    request->send(200, "text/plain", "Queued");
+  });
+  def_route_with_auth("/udsResponse", server, HTTP_GET, [uds_battery](AsyncWebServerRequest* request) {
+    Battery* batt = uds_battery(request);
+    if (!batt) {
+      return request->send(404, "text/plain", "This battery has no UDS console");
+    }
+    request->send(200, "text/plain", batt->uds_response_text());
+  });
+#endif  // SMALL_FLASH_DEVICE
+
   register_dump_can_route(server);
 
   // Route for editing BATTERY_USE_VOLTAGE_LIMITS
