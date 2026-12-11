@@ -168,15 +168,6 @@ class Battery {
   virtual void end_balancing() {}
   virtual void handle_precharge() {}
 
-#ifndef SMALL_FLASH_DEVICE
-  // Diagnostic (UDS) requests typed in on the advanced battery page, to look into undocumented
-  // data. queue_uds_request() returns nullptr when the request was queued, else why it was refused.
-  virtual bool supports_uds_console() { return false; }
-  virtual const char* queue_uds_request(const uint8_t* data, uint8_t len) { return "Not supported"; }
-  // Status of the last request, or the answer as hex
-  virtual String uds_response_text() { return String(); }
-#endif  // SMALL_FLASH_DEVICE
-
   // Fake battery only: set this pack's voltage (V) and SOH (%) from its More Battery Info tab
   virtual void set_fake_voltage(float v) {}
   virtual void set_fake_soh(float soh_percent) {}

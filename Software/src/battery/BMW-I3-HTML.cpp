@@ -228,20 +228,6 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
       }
       content += "</h4>";
     }
-    // UDS console: any read request to the BMS, the answer polled until it is in
-    content +=
-        "<h4>UDS request (hex): <input id='udsIn' value='22 DD 61' size='16'> "
-        "<button onclick='udsSend()'>Send</button></h4>"
-        "<p style='color:#bbb;'>Read only: 22, 19, 31 03, 10 01, 10 03, 3E 00</p>"
-        "<pre id='udsOut' style='white-space:pre-wrap;'></pre>"
-        "<script>function udsSend(){var b=new URLSearchParams(location.search).get('battery')||'1',"
-        "o=document.getElementById('udsOut'),n=0;"
-        "function p(){fetch('/udsResponse?battery='+b).then(function(r){return r.text()}).then(function(t){"
-        "o.textContent=t;if(/^(Queued|Waiting)/.test(t)&&++n<20)setTimeout(p,700)})}"
-        "o.textContent='Sending...';"
-        "fetch('/udsRequest?battery='+b+'&data='+encodeURIComponent(document.getElementById('udsIn').value),"
-        "{method:'PUT'}).then(function(r){return r.text().then(function(t){o.textContent=t;"
-        "if(r.ok)setTimeout(p,700)})})}</script>";
   }
   return content;
 }
