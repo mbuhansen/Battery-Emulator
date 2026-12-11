@@ -314,28 +314,11 @@ void BmwI3Battery::initiate_balancing() {
   UserRequestBalancingMillis = millis();
 }
 
-void BmwI3Battery::end_balancing() {
-  UserRequestBalancing = NONE;
-  UserRequestBalancingMillis = 0;
-  balancing_mode_active = false;
-  can_communication_stopped = false;
-  BMW_12F.data.u8[3] = BMW_12F_BYTE3_ACTIVE;  // Restore active state
-  cmdState = SOC;
-  battery_info_available = false;
 #ifndef SMALL_FLASH_DEVICE
-  sym_poll_due = true;  // read what the SME logged about the balancing it just did
-#endif
-  set_event(EVENT_BALANCING_END, 0, battery_index);
-}
-
-#ifndef SMALL_FLASH_DEVICE
-void BmwI3Battery::send_sym_request() {
+void BmwI3Battery::start_uds_request(const CAN_frame* request) {
   uds_rx_active = false;
   uds_rx_pending = false;
-  sym_reads[sym_index].asked = true;
-  BMW_6F1_SYM.data.u8[3] = sym_reads[sym_index].did >> 8;
-  BMW_6F1_SYM.data.u8[4] = sym_reads[sym_index].did & 0xFF;
-  transmit_can_frame(&BMW_6F1_SYM);
+  transmit_can_frame(request);
 }
 
 // Frames from 0x607 carry the tester address 0xF1 in byte 0, then a normal ISO-TP frame. Returns
@@ -394,11 +377,54 @@ bool BmwI3Battery::collect_uds_answer(const CAN_frame& rx_frame) {
   return true;
 }
 
-// The answer to the 0x22 request of sym_reads[sym_index]
-void BmwI3Battery::handle_sym_response(const CAN_frame& rx_frame) {
-  if (!collect_uds_answer(rx_frame)) {
+// Answer to 19 02 FF: 59 02 <availability mask>, then 3 bytes code and 1 byte status per DTC
+void BmwI3Battery::handle_dtc_answer() {
+  DATALAYER_BATTERY_DTC_TYPE& dtc = datalayer_battery->dtc;
+  dtc_answer_done = true;
+  dtc.dtc_last_read_millis = millis();
+  const uint16_t kept = uds_rx_length < UDS_RX_MAX ? uds_rx_length : UDS_RX_MAX;
+  if (kept < 3 || uds_rx[0] != 0x59 || uds_rx[1] != 0x02) {
+    dtc.dtc_read_failed = true;
     return;
   }
+  uint8_t count = 0;
+  for (uint16_t offset = 3; offset + 3 < kept && count < DATALAYER_BATTERY_DTC_TYPE::MAX_DTC_COUNT; offset += 4) {
+    const uint32_t code = ((uint32_t)uds_rx[offset] << 16) | ((uint32_t)uds_rx[offset + 1] << 8) | uds_rx[offset + 2];
+    const uint8_t status = uds_rx[offset + 3];
+    if (code == 0 && status == 0) {
+      continue;
+    }
+    dtc.dtc_codes[count] = code;
+    dtc.dtc_status[count] = status;
+    count++;
+  }
+  dtc.dtc_count = count;
+  const uint16_t reported = (uds_rx_length - 3) / 4;
+  dtc.dtc_reported_count = reported > count ? reported : count;
+  dtc.dtc_read_failed = false;
+}
+
+void BmwI3Battery::handle_contactor_release_answer() {
+  if (uds_rx_length >= 3 && uds_rx[0] == 0x7F) {
+    contactor_release_nrc_code = uds_rx[2];
+  } else if (uds_rx_length >= 4 && uds_rx[0] == 0x62 && uds_rx[1] == 0xDD && uds_rx[2] == 0x61) {
+    contactor_release = uds_rx[3];
+    contactor_release_nrc_code = 0;
+  } else {
+    return;
+  }
+  contactor_release_answer_ms = millis();
+}
+
+void BmwI3Battery::send_sym_request() {
+  sym_reads[sym_index].asked = true;
+  BMW_6F1_SYM.data.u8[3] = sym_reads[sym_index].did >> 8;
+  BMW_6F1_SYM.data.u8[4] = sym_reads[sym_index].did & 0xFF;
+  start_uds_request(&BMW_6F1_SYM);
+}
+
+// The answer to the 0x22 request of sym_reads[sym_index]
+void BmwI3Battery::handle_sym_response() {
   SymDidRead& r = sym_reads[sym_index];
   const uint16_t kept = uds_rx_length < UDS_RX_MAX ? uds_rx_length : UDS_RX_MAX;
   if (kept >= 3 && uds_rx[0] == 0x7F) {
@@ -511,6 +537,20 @@ String BmwI3Battery::uds_response_text() {
   return text;
 }
 #endif  // SMALL_FLASH_DEVICE
+
+void BmwI3Battery::end_balancing() {
+  UserRequestBalancing = NONE;
+  UserRequestBalancingMillis = 0;
+  balancing_mode_active = false;
+  can_communication_stopped = false;
+  BMW_12F.data.u8[3] = BMW_12F_BYTE3_ACTIVE;  // Restore active state
+  cmdState = SOC;
+  battery_info_available = false;
+#ifndef SMALL_FLASH_DEVICE
+  sym_poll_due = true;  // read what the SME logged about the balancing it just did
+#endif
+  set_event(EVENT_BALANCING_END, 0, battery_index);
+}
 
 #ifndef SMALL_FLASH_DEVICE
 void BmwI3Battery::calculate_soc_havrla() {
@@ -1064,8 +1104,22 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
       break;
     case 0x607:  //BMS - responses to message requests on 0x615
 #ifndef SMALL_FLASH_DEVICE
+      if (cmdState == READ_DTC_WAIT) {
+        if (collect_uds_answer(rx_frame)) {
+          handle_dtc_answer();
+        }
+        break;
+      }
+      if (cmdState == CONTACTOR_RELEASE) {
+        if (collect_uds_answer(rx_frame)) {
+          handle_contactor_release_answer();
+        }
+        break;
+      }
       if (cmdState == SYM_INFO) {
-        handle_sym_response(rx_frame);
+        if (collect_uds_answer(rx_frame)) {
+          handle_sym_response();
+        }
         break;
       }
       if (cmdState == UDS_CONSOLE) {
@@ -1494,9 +1548,13 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
         cmdState = CLEAR_DTC;
         UserRequestDTCreset = false;
       }
-
-      next_data = 0;
 #ifndef SMALL_FLASH_DEVICE
+      // A DTC read goes ahead of the normal polling, unless an SME answer is still coming
+      if (UserRequestDTCread && cmdState != OFF && cmdState != CLEAR_DTC && cmdState != READ_DTC_WAIT &&
+          cmdState != SYM_INFO && cmdState != UDS_CONSOLE && !uds_answer_pending(currentMillis)) {
+        cmdState = READ_DTC;
+        UserRequestDTCread = false;
+      }
       // A UDS console request takes one slot, or until its answer when the SME said it is coming,
       // then polling goes on where it was
       if (cmdState == UDS_CONSOLE && !uds_answer_pending(currentMillis)) {
@@ -1505,18 +1563,20 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
       if (cmdState != UDS_CONSOLE && uds_state.load() == UDS_WAITING) {
         uds_state.store(UDS_NO_ANSWER);
       }
-      if (uds_state.load() == UDS_QUEUED && cmdState != OFF && cmdState != CLEAR_DTC && cmdState != SYM_INFO) {
+      if (uds_state.load() == UDS_QUEUED && cmdState != OFF && cmdState != CLEAR_DTC && cmdState != READ_DTC &&
+          cmdState != READ_DTC_WAIT && cmdState != SYM_INFO && cmdState != UDS_CONSOLE &&
+          !uds_answer_pending(currentMillis)) {
         uds_resume_state = cmdState;
         BMW_6F1_UDS.DLC = 2 + uds_req_len;
         BMW_6F1_UDS.data.u8[1] = uds_req_len;
         memcpy(&BMW_6F1_UDS.data.u8[2], uds_req, uds_req_len);
-        uds_rx_active = false;
-        uds_rx_pending = false;
         uds_state.store(UDS_WAITING);
-        transmit_can_frame(&BMW_6F1_UDS);
+        start_uds_request(&BMW_6F1_UDS);
         cmdState = UDS_CONSOLE;
       }
 #endif
+
+      next_data = 0;
       switch (cmdState) {
         case SOC:
           transmit_can_frame(&BMW_6F1_CELL);
@@ -1553,11 +1613,33 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
           break;
         case CELL_VOLTAGE_CELLNO_LAST:
 #ifndef SMALL_FLASH_DEVICE
+          if (contactor_release_due ||
+              currentMillis - contactor_release_last_poll_ms >= CONTACTOR_RELEASE_POLL_INTERVAL_MS) {
+            contactor_release_due = false;
+            contactor_release_last_poll_ms = currentMillis;
+            start_uds_request(&BMW_6F1_CONTACTOR_RELEASE);
+            cmdState = CONTACTOR_RELEASE;
+            break;
+          }
           if (sym_poll_due || currentMillis - sym_last_poll_ms >= SYM_POLL_INTERVAL_MS) {
             sym_index = 0;
             send_sym_request();
             cmdState = SYM_INFO;
             break;
+          }
+#endif
+          transmit_can_frame(&BMW_6F1_SOC);
+          cmdState = SOC;
+          break;
+        case CONTACTOR_RELEASE:
+        case READ_DTC_WAIT:
+#ifndef SMALL_FLASH_DEVICE
+          if (uds_answer_pending(currentMillis)) {
+            break;  // the SME is still working on it
+          }
+          if (cmdState == READ_DTC_WAIT && !dtc_answer_done) {
+            datalayer_battery->dtc.dtc_last_read_millis = currentMillis;
+            datalayer_battery->dtc.dtc_read_failed = true;
           }
 #endif
           transmit_can_frame(&BMW_6F1_SOC);
@@ -1579,6 +1661,15 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
           cmdState = SOC;
           break;
         case UDS_CONSOLE:  // this slot is the console request's
+          break;
+        case READ_DTC:
+#ifndef SMALL_FLASH_DEVICE
+          dtc_answer_done = false;
+          start_uds_request(&BMW_6F1_READ_DTC);
+          cmdState = READ_DTC_WAIT;
+#else
+          cmdState = SOC;
+#endif
           break;
         case CLEAR_DTC:
           transmit_can_frame(&BMW_6F1_CLEAR_DTC);

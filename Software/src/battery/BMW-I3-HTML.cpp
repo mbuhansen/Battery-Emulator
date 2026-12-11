@@ -117,10 +117,28 @@ String BmwI3HtmlRenderer::get_status_html() {
 #ifndef SMALL_FLASH_DEVICE
   content += "<h4>Internal resistance: " + String(batt.pack_resistance_mOhm()) + " m\u03a9</h4>";
   content += "<h4>SOC Havrla: " + String(batt.SOC_havrla() / 100.0f, 1) + " %</h4>";
+  content += "<h4>Contactor release (SME 0xDD61): ";
+  if (!batt.contactor_release_read()) {
+    content += "Not read yet";
+  } else if (batt.contactor_release_nrc()) {
+    content += "Negative response 0x" + String(batt.contactor_release_nrc(), HEX);
+  } else {
+    char hex[4];
+    snprintf(hex, sizeof(hex), "%02X", batt.contactor_release_value());
+    content += hex;
+  }
+  content += "</h4>";
 #endif  // SMALL_FLASH_DEVICE
 
   return content;
 }
+
+#ifndef SMALL_FLASH_DEVICE
+// BMW codes are shown as raw 6-digit hex and matched against bmw_i3_dtc.json by their decimal code
+String BmwI3HtmlRenderer::get_dtc_html() {
+  return render_dtc_section_html(batt.dtc_data(), "bmw_i3_dtc.json", false);
+}
+#endif  // SMALL_FLASH_DEVICE
 
 #ifndef SMALL_FLASH_DEVICE
 // The balancing history gets a panel of its own, above the Start/Stop Balancing button. The
@@ -128,7 +146,7 @@ String BmwI3HtmlRenderer::get_status_html() {
 String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
   String content;
   if (strcmp(identifier, "startBalancing") == 0 || strcmp(identifier, "endBalancing") == 0) {
-    content.reserve(2048);
+    content.reserve(3072);
     content += "</div><div class='battery-panel'><h3>Balancing</h3>";
     content += "<h4>Cell delta now: " + String(batt.cell_delta_mV()) + " mV</h4>";
     content +=

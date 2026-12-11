@@ -57,6 +57,17 @@ class BmwI3Battery : public CanBattery {
 
   bool supports_reset_DTC() { return true; }
   void reset_DTC() { UserRequestDTCreset = true; }
+#ifndef SMALL_FLASH_DEVICE
+  bool supports_read_DTC() { return true; }
+  void read_DTC() { UserRequestDTCread = true; }
+  DATALAYER_BATTERY_DTC_TYPE& dtc_data() { return datalayer_battery->dtc; }
+  // SME contactor release (0xDD61 SCHUETZ_FREIGABE), the bit that releases or blocks the contactors.
+  // A working pack answers 01. contactor_release_read() is false until the SME has answered.
+  bool contactor_release_read() { return contactor_release_answer_ms != 0; }
+  uint8_t contactor_release_value() { return contactor_release; }
+  // Negative response code of the last read, 0 when the SME answered with the value
+  uint8_t contactor_release_nrc() { return contactor_release_nrc_code; }
+#endif  // SMALL_FLASH_DEVICE
 
   // SOC% raw battery value. Might not always reach 100%
   uint16_t SOC_raw() { return (battery_HVBatt_SOC * 10); }
@@ -107,7 +118,7 @@ class BmwI3Battery : public CanBattery {
 
   // Balancing history the SME keeps while the pack sleeps, read over UDS 0x22 after it wakes.
   // The response layouts are not documented, so the payload is kept raw for decoding from logs.
-  static constexpr uint8_t SYM_DID_COUNT = 7;
+  static constexpr uint8_t SYM_DID_COUNT = 6;
   static constexpr uint8_t SYM_DATA_MAX = 48;
   struct SymDidRead {
     uint16_t did;
@@ -120,13 +131,13 @@ class BmwI3Battery : public CanBattery {
     bool asked;  // a request has been sent
   };
   const SymDidRead& sym_read(uint8_t index) const { return sym_reads[index]; }
+  uint16_t cell_delta_mV() {
+    return datalayer_battery->status.cell_max_voltage_mV - datalayer_battery->status.cell_min_voltage_mV;
+  }
 
   bool supports_uds_console() { return true; }
   const char* queue_uds_request(const uint8_t* data, uint8_t len);
   String uds_response_text();
-  uint16_t cell_delta_mV() {
-    return datalayer_battery->status.cell_max_voltage_mV - datalayer_battery->status.cell_min_voltage_mV;
-  }
 #endif  // SMALL_FLASH_DEVICE
 
   // Contactor-engagement watchdog state for the web UI
@@ -140,6 +151,58 @@ class BmwI3Battery : public CanBattery {
 
  private:
   bool UserRequestDTCreset = false;
+#ifndef SMALL_FLASH_DEVICE
+  bool UserRequestDTCread = false;
+  bool dtc_answer_done = false;
+
+  uint8_t contactor_release = 0;
+  uint8_t contactor_release_nrc_code = 0;
+  unsigned long contactor_release_answer_ms = 0;
+  bool contactor_release_due = true;  // read after startup, then every 5 minutes
+  unsigned long contactor_release_last_poll_ms = 0;
+  static constexpr unsigned long CONTACTOR_RELEASE_POLL_INTERVAL_MS = 300000;
+
+  // ISO-TP reassembly of the SME's answers on 0x607 to our requests (tester address 0xF1). The
+  // buffer holds a 19 02 answer with MAX_DTC_COUNT codes; longer answers are counted, not kept.
+  static constexpr uint16_t UDS_RX_MAX = 3 + 4 * DATALAYER_BATTERY_DTC_TYPE::MAX_DTC_COUNT;
+  uint8_t uds_rx[UDS_RX_MAX];
+  uint16_t uds_rx_length = 0;    // length the SME announced
+  uint16_t uds_rx_received = 0;  // bytes received, only the first UDS_RX_MAX are kept
+  bool uds_rx_active = false;    // a multi-frame answer is being collected
+  // The SME answered 7F xx 78 (answer coming). It ignores new requests until the real answer, which
+  // can take up to 5 s, so polling waits for it, at most UDS_PENDING_TIMEOUT_MS.
+  bool uds_rx_pending = false;
+  unsigned long uds_pending_ms = 0;
+  static constexpr unsigned long UDS_PENDING_TIMEOUT_MS = 6000;
+  bool uds_answer_pending(unsigned long currentMillis) {
+    return uds_rx_pending && currentMillis - uds_pending_ms < UDS_PENDING_TIMEOUT_MS;
+  }
+  void start_uds_request(const CAN_frame* request);
+  bool collect_uds_answer(const CAN_frame& rx_frame);
+  void handle_dtc_answer();
+  void handle_contactor_release_answer();
+
+  SymDidRead sym_reads[SYM_DID_COUNT] = {
+      {0xDFE2, "Last balancing (SYMMETRIERBAND)"},           {0xDDC9, "Last balancing duration (MAX_SYM_DAUER)"},
+      {0xDDC6, "Balancing time classes (HISTO_SYM_DAUER)"},  {0xDDC7, "Cells balanced (HISTO_SYM_ZELLANZAHL)"},
+      {0xDDC8, "Max SOC delta last 5 trips (SYM_DELTASOC)"}, {0x6516, "Balancing state (ST_SYM_MODUS)"}};
+  uint8_t sym_index = 0;     // entry of sym_reads being polled while cmdState is SYM_INFO
+  bool sym_poll_due = true;  // read after startup and after offline balancing ends
+  unsigned long sym_last_poll_ms = 0;
+  static constexpr unsigned long SYM_POLL_INTERVAL_MS = 300000;  // and every 5 minutes
+  CAN_frame BMW_6F1_SYM = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6F1, .data = {0x07, 0x03, 0x22, 0x00, 0x00}};
+  void send_sym_request();
+  void handle_sym_response();
+
+  // UDS console: one request from the web page, sent in a 640 ms polling slot of its own
+  enum UdsConsoleState : uint8_t { UDS_IDLE, UDS_QUEUED, UDS_WAITING, UDS_DONE, UDS_NO_ANSWER };
+  std::atomic<uint8_t> uds_state{UDS_IDLE};
+  uint8_t uds_req[6];
+  uint8_t uds_req_len = 0;
+  uint8_t uds_answer[UDS_RX_MAX];
+  uint16_t uds_answer_length = 0;
+  CAN_frame BMW_6F1_UDS = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x6F1, .data = {0x07}};
+#endif  // SMALL_FLASH_DEVICE
   enum BalancingState { NONE, REQUESTED, STARTING, EXECUTING };
   BalancingState UserRequestBalancing = NONE;
   unsigned long UserRequestBalancingMillis = 0;
@@ -227,45 +290,6 @@ class BmwI3Battery : public CanBattery {
   void calculate_soc_havrla();
   uint16_t update_soc_report_whole_percent(uint16_t source_soc_pptt);
   void apply_havrla_power_limits();
-
-  SymDidRead sym_reads[SYM_DID_COUNT] = {
-      {0xDFE2, "Last balancing (SYMMETRIERBAND)"},           {0xDDC9, "Last balancing duration (MAX_SYM_DAUER)"},
-      {0xDDC6, "Balancing time classes (HISTO_SYM_DAUER)"},  {0xDDC7, "Cells balanced (HISTO_SYM_ZELLANZAHL)"},
-      {0xDDC8, "Max SOC delta last 5 trips (SYM_DELTASOC)"}, {0x6516, "Balancing state (ST_SYM_MODUS)"},
-      {0xDD61, "Contactor release (SCHUETZ_FREIGABE)"}};
-  uint8_t sym_index = 0;     // entry of sym_reads being polled while cmdState is SYM_INFO
-  bool sym_poll_due = true;  // read after startup and after offline balancing ends
-  unsigned long sym_last_poll_ms = 0;
-  static constexpr unsigned long SYM_POLL_INTERVAL_MS = 300000;  // and every 5 minutes
-  CAN_frame BMW_6F1_SYM = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6F1, .data = {0x07, 0x03, 0x22, 0x00, 0x00}};
-
-  void send_sym_request();
-  void handle_sym_response(const CAN_frame& rx_frame);
-
-  // ISO-TP reassembly of the answers on 0x607 to our own requests (tester address 0xF1)
-  static constexpr uint8_t UDS_RX_MAX = 128;
-  uint8_t uds_rx[UDS_RX_MAX];
-  uint16_t uds_rx_length = 0;    // length the SME announced
-  uint16_t uds_rx_received = 0;  // bytes received, only the first UDS_RX_MAX are kept
-  bool uds_rx_active = false;    // a multi-frame answer is being collected
-  // The SME answered 7F xx 78 (answer coming). It ignores new requests until the real answer, which
-  // can take 5 s (0xDFE2), so polling waits for it, up to UDS_PENDING_TIMEOUT_MS.
-  bool uds_rx_pending = false;
-  unsigned long uds_pending_ms = 0;
-  static constexpr unsigned long UDS_PENDING_TIMEOUT_MS = 6000;
-  bool uds_answer_pending(unsigned long currentMillis) {
-    return uds_rx_pending && currentMillis - uds_pending_ms < UDS_PENDING_TIMEOUT_MS;
-  }
-  bool collect_uds_answer(const CAN_frame& rx_frame);
-
-  // UDS console: one request from the web page, sent in a 640 ms polling slot of its own
-  enum UdsConsoleState : uint8_t { UDS_IDLE, UDS_QUEUED, UDS_WAITING, UDS_DONE, UDS_NO_ANSWER };
-  std::atomic<uint8_t> uds_state{UDS_IDLE};
-  uint8_t uds_req[6];
-  uint8_t uds_req_len = 0;
-  uint8_t uds_answer[UDS_RX_MAX];
-  uint16_t uds_answer_length = 0;
-  CAN_frame BMW_6F1_UDS = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x6F1, .data = {0x07}};
 #endif  // SMALL_FLASH_DEVICE
 
   uint8_t increment_alive_counter(uint8_t counter);
@@ -281,6 +305,9 @@ class BmwI3Battery : public CanBattery {
     CELL_VOLTAGE_CELLNO,
     CELL_VOLTAGE_CELLNO_LAST,
     CLEAR_DTC,
+    READ_DTC,
+    READ_DTC_WAIT,
+    CONTACTOR_RELEASE,
     SYM_INFO,
     UDS_CONSOLE,
     OFF
@@ -472,6 +499,16 @@ class BmwI3Battery : public CanBattery {
                                                  .DLC = 4,
                                                  .ID = 0x6F1,
                                                  .data = {0x07, 0x30, 0x00, 0x02}};
+  static constexpr CAN_frame BMW_6F1_READ_DTC = {.FD = false,
+                                                 .ext_ID = false,
+                                                 .DLC = 5,
+                                                 .ID = 0x6F1,
+                                                 .data = {0x07, 0x03, 0x19, 0x02, 0xFF}};  // All DTCs, any status
+  static constexpr CAN_frame BMW_6F1_CONTACTOR_RELEASE = {.FD = false,
+                                                          .ext_ID = false,
+                                                          .DLC = 5,
+                                                          .ID = 0x6F1,
+                                                          .data = {0x07, 0x03, 0x22, 0xDD, 0x61}};
   static constexpr CAN_frame BMW_6F1_CLEAR_DTC = {.FD = false,
                                                   .ext_ID = false,
                                                   .DLC = 6,
