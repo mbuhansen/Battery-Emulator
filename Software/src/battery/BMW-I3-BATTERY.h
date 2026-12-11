@@ -116,7 +116,7 @@ class BmwI3Battery : public CanBattery {
 
   // Balancing history the SME keeps while the pack sleeps, read over UDS 0x22 after it wakes.
   // The response layouts are not documented, so the payload is kept raw for decoding from logs.
-  static constexpr uint8_t SYM_DID_COUNT = 5;
+  static constexpr uint8_t SYM_DID_COUNT = 4;
   static constexpr uint8_t SYM_DATA_MAX = 48;
   struct SymDidRead {
     uint16_t did;
@@ -180,8 +180,8 @@ class BmwI3Battery : public CanBattery {
   void handle_dtc_answer();
   void handle_contactor_release_answer();
 
-  SymDidRead sym_reads[SYM_DID_COUNT] = {{0xDFE2, "Last balancing (SYMMETRIERBAND)"},
-                                         {0xDDC9, "Last balancing duration (MAX_SYM_DAUER)"},
+  // 0xDFE2 SYMMETRIERBAND is left out: it answers 7F 22 72 after 5 s, also in the extended session.
+  SymDidRead sym_reads[SYM_DID_COUNT] = {{0xDDC9, "Last balancing duration (MAX_SYM_DAUER)"},
                                          {0xDDC6, "Balancings in pack life (HISTO_SYM_DAUER)"},
                                          {0xDDC8, "Max SOC delta last 5 trips (SYM_DELTASOC)"},
                                          {0x6516, "Balancing state (ST_SYM_MODUS)"}};
