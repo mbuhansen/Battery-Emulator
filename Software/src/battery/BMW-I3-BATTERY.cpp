@@ -333,6 +333,8 @@ void BmwI3Battery::end_balancing() {
 #ifndef SMALL_FLASH_DEVICE
 void BmwI3Battery::send_sym_request() {
   uds_rx_active = false;
+  uds_rx_pending = false;
+  sym_reads[sym_index].asked = true;
   BMW_6F1_SYM.data.u8[3] = sym_reads[sym_index].did >> 8;
   BMW_6F1_SYM.data.u8[4] = sym_reads[sym_index].did & 0xFF;
   transmit_can_frame(&BMW_6F1_SYM);
@@ -385,7 +387,13 @@ bool BmwI3Battery::collect_uds_answer(const CAN_frame& rx_frame) {
     return false;
   }
   uds_rx_active = false;
-  return !(uds_rx_length >= 3 && uds_rx[0] == 0x7F && uds_rx[2] == 0x78);
+  if (uds_rx_length >= 3 && uds_rx[0] == 0x7F && uds_rx[2] == 0x78) {
+    uds_rx_pending = true;
+    uds_pending_ms = millis();
+    return false;
+  }
+  uds_rx_pending = false;
+  return true;
 }
 
 // The answer to the 0x22 request of sym_reads[sym_index]
@@ -1480,11 +1488,12 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
 
       next_data = 0;
 #ifndef SMALL_FLASH_DEVICE
-      // A UDS console request takes one slot, then polling goes on where it was
-      if (cmdState == UDS_CONSOLE) {
+      // A UDS console request takes one slot, or until its answer when the SME said it is coming,
+      // then polling goes on where it was
+      if (cmdState == UDS_CONSOLE && !uds_answer_pending(currentMillis)) {
         cmdState = uds_resume_state;
       }
-      if (uds_state.load() == UDS_WAITING) {
+      if (cmdState != UDS_CONSOLE && uds_state.load() == UDS_WAITING) {
         uds_state.store(UDS_NO_ANSWER);
       }
       if (uds_state.load() == UDS_QUEUED && cmdState != OFF && cmdState != CLEAR_DTC && cmdState != SYM_INFO) {
@@ -1493,6 +1502,7 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
         BMW_6F1_UDS.data.u8[1] = uds_req_len;
         memcpy(&BMW_6F1_UDS.data.u8[2], uds_req, uds_req_len);
         uds_rx_active = false;
+        uds_rx_pending = false;
         uds_state.store(UDS_WAITING);
         transmit_can_frame(&BMW_6F1_UDS);
         cmdState = UDS_CONSOLE;
@@ -1546,6 +1556,9 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
           break;
         case SYM_INFO:  // one balancing history read per 640 ms slot, then back to normal polling
 #ifndef SMALL_FLASH_DEVICE
+          if (uds_answer_pending(currentMillis)) {
+            break;  // the SME is still working on the last one
+          }
           if (++sym_index < SYM_DID_COUNT) {
             send_sym_request();
             break;

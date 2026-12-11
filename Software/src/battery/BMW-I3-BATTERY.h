@@ -115,6 +115,7 @@ class BmwI3Battery : public CanBattery {
     uint8_t nrc;            // negative response code of the last answer, 0 = positive answer
     unsigned long read_ms;  // millis() of the last answer, 0 = not answered yet
     uint8_t data[SYM_DATA_MAX];
+    bool asked;  // a request has been sent
   };
   const SymDidRead& sym_read(uint8_t index) const { return sym_reads[index]; }
 
@@ -244,6 +245,14 @@ class BmwI3Battery : public CanBattery {
   uint16_t uds_rx_length = 0;    // length the SME announced
   uint16_t uds_rx_received = 0;  // bytes received, only the first UDS_RX_MAX are kept
   bool uds_rx_active = false;    // a multi-frame answer is being collected
+  // The SME answered 7F xx 78 (answer coming). It ignores new requests until the real answer, which
+  // can take 5 s (0xDFE2), so polling waits for it, up to UDS_PENDING_TIMEOUT_MS.
+  bool uds_rx_pending = false;
+  unsigned long uds_pending_ms = 0;
+  static constexpr unsigned long UDS_PENDING_TIMEOUT_MS = 6000;
+  bool uds_answer_pending(unsigned long currentMillis) {
+    return uds_rx_pending && currentMillis - uds_pending_ms < UDS_PENDING_TIMEOUT_MS;
+  }
   bool collect_uds_answer(const CAN_frame& rx_frame);
 
   // UDS console: one request from the web page, sent in a 640 ms polling slot of its own
