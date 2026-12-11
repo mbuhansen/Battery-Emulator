@@ -140,7 +140,7 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
       snprintf(hex, sizeof(hex), "%04X", r.did);
       content += "<h4>" + String(r.name) + " 0x" + String(hex) + ": ";
       if (r.read_ms == 0) {
-        content += "Not read yet";
+        content += r.asked ? "No answer" : "Not read yet";
       } else if (r.nrc) {
         snprintf(hex, sizeof(hex), "%02X", r.nrc);
         content += "Negative response 0x" + String(hex);
