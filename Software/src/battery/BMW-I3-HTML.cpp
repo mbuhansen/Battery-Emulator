@@ -154,8 +154,8 @@ static void add_duration(String& out, uint32_t seconds) {
 }
 
 // Layouts worked out by comparing reads before and after an offline balancing: one balancing added a
-// record to 0xDDC9 and 0xDDC8 and counted one up in 0xDDC6 and 0xDDC7. Returns false for the PIDs
-// whose layout is not known, which are then shown as raw bytes only.
+// record to 0xDDC9 and 0xDDC8 and counted one up in 0xDDC6. Returns false for the PIDs whose layout
+// is not known, which are then shown as raw bytes only.
 static bool decode_sym_did(String& out, uint16_t did, const uint8_t* d, uint8_t n) {
   switch (did) {
     case 0xDDC9: {  // 5 records, newest first: uint32 duration s, uint32 SME time s, flag
@@ -178,21 +178,17 @@ static bool decode_sym_did(String& out, uint16_t did, const uint8_t* d, uint8_t 
       }
       out += " % (newest first)";
       return true;
-    case 0xDDC6:  // count per duration class: one uint16, then uint32 values
+    case 0xDDC6: {  // lifetime count per duration class (one uint16, then uint32): their sum
       if (n < 2) {
         return false;
       }
-      out += "counts " + String(((uint16_t)d[0] << 8) | d[1]);
+      uint32_t total = ((uint16_t)d[0] << 8) | d[1];
       for (uint8_t i = 2; i + 4 <= n; i += 4) {
-        out += ", " + String(be32(&d[i]));
+        total += be32(&d[i]);
       }
+      out += String(total);
       return true;
-    case 0xDDC7:  // count per class of cells to balance, uint16 values
-      out += "counts ";
-      for (uint8_t i = 0; i + 2 <= n; i += 2) {
-        out += (i ? ", " : "") + String(((uint16_t)d[i] << 8) | d[i + 1]);
-      }
-      return true;
+    }
     default:
       return false;
   }
@@ -222,6 +218,10 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
       } else {
         // Decoded value where the layout is known, with the raw bytes below it to check against
         const bool decoded = decode_sym_did(content, r.did, r.data, r.stored);
+        if (decoded && r.did == 0xDDC6) {  // the class counts themselves tell little, only their sum is shown
+          content += "</h4>";
+          continue;
+        }
         content += decoded ? "</h4><p style='margin:0 0 .6em;color:#999;font-size:.85em;'>" : "";
         content += "<span style='font-family:monospace;'>";
         for (uint8_t j = 0; j < r.stored; j++) {
