@@ -2,7 +2,6 @@
 #define BMW_I3_BATTERY_H
 
 #include <Arduino.h>
-#include <atomic>
 #include "../datalayer/datalayer.h"
 #include "../devboard/hal/hal.h"
 #include "BMW-I3-HTML.h"
@@ -137,9 +136,6 @@ class BmwI3Battery : public CanBattery {
     return datalayer_battery->status.cell_max_voltage_mV - datalayer_battery->status.cell_min_voltage_mV;
   }
 
-  bool supports_uds_console() { return true; }
-  const char* queue_uds_request(const uint8_t* data, uint8_t len);
-  String uds_response_text();
   // Outcome of the last Start/Stop Balancing session, empty when there was none since startup
   String balancing_session_text();
 #endif  // SMALL_FLASH_DEVICE
@@ -212,14 +208,6 @@ class BmwI3Battery : public CanBattery {
   unsigned long session_end_ms = 0;
   const SymDidRead* last_balancings();  // the 0xDDC9 entry, if it holds at least one record
 
-  // UDS console: one request from the web page, sent in a 640 ms polling slot of its own
-  enum UdsConsoleState : uint8_t { UDS_IDLE, UDS_QUEUED, UDS_WAITING, UDS_DONE, UDS_NO_ANSWER };
-  std::atomic<uint8_t> uds_state{UDS_IDLE};
-  uint8_t uds_req[6];
-  uint8_t uds_req_len = 0;
-  uint8_t uds_answer[UDS_RX_MAX];
-  uint16_t uds_answer_length = 0;
-  CAN_frame BMW_6F1_UDS = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x6F1, .data = {0x07}};
 #endif  // SMALL_FLASH_DEVICE
   enum BalancingState { NONE, REQUESTED, STARTING, EXECUTING };
   BalancingState UserRequestBalancing = NONE;
@@ -327,12 +315,10 @@ class BmwI3Battery : public CanBattery {
     READ_DTC_WAIT,
     CONTACTOR_RELEASE,
     SYM_INFO,
-    UDS_CONSOLE,
     OFF
   };
 
   CmdState cmdState = SOC;
-  CmdState uds_resume_state = SOC;  // polling state to go on from after a UDS console request
 
   /* CAN messages from PT-CAN2 not needed to operate the battery
      0AA 105 13D 0BB 0AD 0A5 150 100 1A1 10E 153 197 429 1AA 12F 59A 2E3 2BE 211 2b3 3FD 2E8 2B7 29D 29C 29B 2C0 330
