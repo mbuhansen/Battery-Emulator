@@ -118,7 +118,7 @@ class BmwI3Battery : public CanBattery {
 
   // Balancing history the SME keeps while the pack sleeps, read over UDS 0x22 after it wakes.
   // The response layouts are not documented, so the payload is kept raw for decoding from logs.
-  static constexpr uint8_t SYM_DID_COUNT = 6;
+  static constexpr uint8_t SYM_DID_COUNT = 5;
   static constexpr uint8_t SYM_DATA_MAX = 48;
   struct SymDidRead {
     uint16_t did;
@@ -182,10 +182,11 @@ class BmwI3Battery : public CanBattery {
   void handle_dtc_answer();
   void handle_contactor_release_answer();
 
-  SymDidRead sym_reads[SYM_DID_COUNT] = {
-      {0xDFE2, "Last balancing (SYMMETRIERBAND)"},           {0xDDC9, "Last balancing duration (MAX_SYM_DAUER)"},
-      {0xDDC6, "Balancing time classes (HISTO_SYM_DAUER)"},  {0xDDC7, "Cells balanced (HISTO_SYM_ZELLANZAHL)"},
-      {0xDDC8, "Max SOC delta last 5 trips (SYM_DELTASOC)"}, {0x6516, "Balancing state (ST_SYM_MODUS)"}};
+  SymDidRead sym_reads[SYM_DID_COUNT] = {{0xDFE2, "Last balancing (SYMMETRIERBAND)"},
+                                         {0xDDC9, "Last balancing duration (MAX_SYM_DAUER)"},
+                                         {0xDDC6, "Balancings in pack life (HISTO_SYM_DAUER)"},
+                                         {0xDDC8, "Max SOC delta last 5 trips (SYM_DELTASOC)"},
+                                         {0x6516, "Balancing state (ST_SYM_MODUS)"}};
   uint8_t sym_index = 0;     // entry of sym_reads being polled while cmdState is SYM_INFO
   bool sym_poll_due = true;  // read after startup and after offline balancing ends
   unsigned long sym_last_poll_ms = 0;
