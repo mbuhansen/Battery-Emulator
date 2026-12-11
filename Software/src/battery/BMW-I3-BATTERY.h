@@ -208,6 +208,10 @@ class BmwI3Battery : public CanBattery {
   bool session_ref_valid = false;
   uint32_t session_ref_sme_time = 0;
   unsigned long session_end_ms = 0;
+  // Cell delta at Start Balancing, and from the first min/max answer after Stop Balancing
+  // (the values at Stop are still the ones from before the battery slept). -1 = not measured.
+  int16_t session_start_delta_mV = -1;
+  int16_t session_end_delta_mV = -1;
   const SymDidRead* last_balancings();  // the 0xDDC9 entry, if it holds at least one record
 
 #endif  // SMALL_FLASH_DEVICE

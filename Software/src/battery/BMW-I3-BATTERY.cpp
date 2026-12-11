@@ -320,6 +320,10 @@ void BmwI3Battery::initiate_balancing() {
   const SymDidRead* r = last_balancings();
   session_ref_valid = r != nullptr;
   session_ref_sme_time = r ? sme_be32(&r->data[4]) : 0;
+  const uint16_t cell_min = datalayer_battery->status.cell_min_voltage_mV;
+  const uint16_t cell_max = datalayer_battery->status.cell_max_voltage_mV;
+  session_start_delta_mV = (cell_min > 0 && cell_max >= cell_min) ? (int16_t)(cell_max - cell_min) : -1;
+  session_end_delta_mV = -1;
   balancing_session = SESSION_RUNNING;
 #endif
 }
@@ -478,6 +482,14 @@ String BmwI3Battery::balancing_session_text() {
     text += String(seconds / 60) + " min";
   } else {
     text += String(seconds / 3600) + " h " + String((seconds % 3600) / 60) + " min";
+  }
+  if (session_start_delta_mV >= 0) {
+    if (session_end_delta_mV < 0) {
+      text += " / checking...";
+    } else {
+      const int16_t drop = session_start_delta_mV - session_end_delta_mV;
+      text += " / " + String(drop < 0 ? "+" : "") + String(drop < 0 ? -drop : drop) + " mV";
+    }
   }
   return text;
 }
@@ -1133,6 +1145,14 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
               if (cellvoltage_temp_mV < 4500) {  // Prevents garbage data from being read on bootup
                 datalayer_battery->status.cell_max_voltage_mV = cellvoltage_temp_mV;
               }
+#ifndef SMALL_FLASH_DEVICE
+              const uint16_t answer_min = (message_data[0] << 8 | message_data[1]);
+              const uint16_t answer_max = (message_data[2] << 8 | message_data[3]);
+              if (balancing_session == SESSION_ENDED && session_start_delta_mV >= 0 && session_end_delta_mV < 0 &&
+                  answer_min > 0 && answer_max >= answer_min && answer_max < 4500) {
+                session_end_delta_mV = answer_max - answer_min;  // first fresh min/max after Stop Balancing
+              }
+#endif
             }
             break;
           case SOH:
