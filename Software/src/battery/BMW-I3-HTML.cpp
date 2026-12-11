@@ -9,6 +9,23 @@ static const char* safeArrayAccess(const char* const arr[], size_t arrSize, int 
   return "Unknown";
 }
 
+static const char* balancingText[16] = {"Not requested",
+                                        "Requested",
+                                        "Starting",
+                                        "Executing",
+                                        "4",
+                                        "5",
+                                        "6",
+                                        "7",
+                                        "8",
+                                        "9",
+                                        "10",
+                                        "11",
+                                        "12",
+                                        "13",
+                                        "14",
+                                        "15"};
+
 String BmwI3HtmlRenderer::get_status_html() {
   String content;
 #ifndef SMALL_FLASH_DEVICE
@@ -102,24 +119,10 @@ String BmwI3HtmlRenderer::get_status_html() {
                                       "Invalid Signal"};
   content +=
       "<h4>Cold shutoff valve: " + String(safeArrayAccess(valveText, 16, batt.ST_cold_shutoff_valve())) + "</h4>";
-  static const char* balancingText[16] = {"Not requested",
-                                          "Requested",
-                                          "Starting",
-                                          "Executing",
-                                          "4",
-                                          "5",
-                                          "6",
-                                          "7",
-                                          "8",
-                                          "9",
-                                          "10",
-                                          "11",
-                                          "12",
-                                          "13",
-                                          "14",
-                                          "15"};
+#ifdef SMALL_FLASH_DEVICE  // the other builds show it in the Balancing panel
   content +=
       "<h4>Balancing status: " + String(safeArrayAccess(balancingText, 16, batt.ST_balancing_status())) + "</h4>";
+#endif
   content += "<h4>Charge abort request: " + String(batt.get_abort_charging_string()) + "</h4>";
 #ifndef SMALL_FLASH_DEVICE
   content += "<h4>Internal resistance: " + String(batt.pack_resistance_mOhm()) + " m\u03a9</h4>";
@@ -161,8 +164,7 @@ static void add_duration(String& out, uint32_t seconds) {
 }
 
 // Layouts worked out by comparing reads before and after an offline balancing: one balancing added a
-// record to 0xDDC9 and 0xDDC8 and counted one up in 0xDDC6. Returns false for the PIDs whose layout
-// is not known, which are then shown as raw bytes only.
+// record to 0xDDC9 and 0xDDC8 and counted one up in 0xDDC6. Returns false when the answer does not fit.
 static bool decode_sym_did(String& out, uint16_t did, const uint8_t* d, uint8_t n) {
   switch (did) {
     case 0xDDC9: {  // 5 records, newest first: uint32 duration s, uint32 SME time s, flag
@@ -176,14 +178,14 @@ static bool decode_sym_did(String& out, uint16_t did, const uint8_t* d, uint8_t 
         add_duration(out, seconds);
         any = true;
       }
-      out += any ? " (newest first)" : "none recorded";
+      out += any ? "" : "none recorded";
       return true;
     }
     case 0xDDC8:  // the last 5 values, newest first, 0.01 %
       for (uint8_t i = 0; i + 2 <= n; i += 2) {
         out += (i ? " / " : "") + String((((uint16_t)d[i] << 8) | d[i + 1]) / 100.0f, 2);
       }
-      out += " % (newest first)";
+      out += " %";
       return true;
     case 0xDDC6: {  // lifetime count per duration class (one uint16, then uint32): their sum
       if (n < 2) {
@@ -212,40 +214,17 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
     if (session.length()) {
       content += "<h4>Last balancing session: " + session + "</h4>";
     }
-    content += "<h4>Cell delta now: " + String(batt.cell_delta_mV()) + " mV</h4>";
     content +=
-        "<p style='color:#bbb;'>Balancing history from the BMS, read after startup, after offline balancing "
-        "and every 5 minutes.</p>";
-    char hex[8];
+        "<h4>Balancing status: " + String(safeArrayAccess(balancingText, 16, batt.ST_balancing_status())) + "</h4>";
+    content += "<h4>Cell delta now: " + String(batt.cell_delta_mV()) + " mV</h4>";
+    // Balancing history from the SME, read after startup and after offline balancing
     for (uint8_t i = 0; i < BmwI3Battery::SYM_DID_COUNT; i++) {
       const BmwI3Battery::SymDidRead& r = batt.sym_read(i);
-      snprintf(hex, sizeof(hex), "%04X", r.did);
-      content += "<h4>" + String(r.name) + " 0x" + String(hex) + ": ";
+      content += "<h4>" + String(r.name) + ": ";
       if (r.read_ms == 0) {
         content += r.asked ? "No answer" : "Not read yet";
-      } else if (r.nrc) {
-        snprintf(hex, sizeof(hex), "%02X", r.nrc);
-        content += "Negative response 0x" + String(hex);
-      } else {
-        // Decoded value where the layout is known, with the raw bytes below it to check against
-        const bool decoded = decode_sym_did(content, r.did, r.data, r.stored);
-        if (decoded && r.did == 0xDDC6) {  // the class counts themselves tell little, only their sum is shown
-          content += "</h4>";
-          continue;
-        }
-        content += decoded ? "</h4><p style='margin:0 0 .6em;color:#999;font-size:.85em;'>" : "";
-        content += "<span style='font-family:monospace;'>";
-        for (uint8_t j = 0; j < r.stored; j++) {
-          snprintf(hex, sizeof(hex), "%02X ", r.data[j]);
-          content += hex;
-        }
-        content += "</span>(" + String(r.length) + " bytes";
-        if (r.stored < r.length) {
-          content += ", first " + String(r.stored) + " shown";
-        }
-        content += ", " + String((millis() - r.read_ms) / 1000) + " s ago)";
-        content += decoded ? "</p>" : "</h4>";
-        continue;
+      } else if (r.nrc || !decode_sym_did(content, r.did, r.data, r.stored)) {
+        content += "No data";
       }
       content += "</h4>";
     }

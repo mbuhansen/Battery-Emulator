@@ -1690,8 +1690,9 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
             cmdState = READ_DTC_WAIT;
             break;
           }
-          if (sym_poll_due || currentMillis - sym_last_poll_ms >= SYM_POLL_INTERVAL_MS) {
+          if (sym_poll_due) {
             sym_index = 0;
+            sym_round_ms = millis();
             send_sym_request();
             cmdState = SYM_INFO;
             break;
@@ -1724,7 +1725,11 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
             break;
           }
           sym_poll_due = false;
-          sym_last_poll_ms = currentMillis;
+          for (uint8_t i = 0; i < SYM_DID_COUNT; i++) {
+            if (sym_reads[i].read_ms == 0 || (long)(sym_reads[i].read_ms - sym_round_ms) < 0) {
+              sym_poll_due = true;  // no answer this round, try again
+            }
+          }
 #endif
           transmit_can_frame(&BMW_6F1_SOC);
           cmdState = SOC;
