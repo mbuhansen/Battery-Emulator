@@ -449,11 +449,12 @@ class BmwI3Battery : public CanBattery {
                                                  .DLC = 4,
                                                  .ID = 0x6F1,
                                                  .data = {0x07, 0x30, 0x00, 0x02}};
+  // DTCs failed now or confirmed. Mask FF also lists the SME's whole history (225 codes on a test pack).
   static constexpr CAN_frame BMW_6F1_READ_DTC = {.FD = false,
                                                  .ext_ID = false,
                                                  .DLC = 5,
                                                  .ID = 0x6F1,
-                                                 .data = {0x07, 0x03, 0x19, 0x02, 0xFF}};  // All DTCs, any status
+                                                 .data = {0x07, 0x03, 0x19, 0x02, 0x09}};
   static constexpr CAN_frame BMW_6F1_CONTACTOR_RELEASE = {.FD = false,
                                                           .ext_ID = false,
                                                           .DLC = 5,
