@@ -845,10 +845,7 @@ void BmwI3Battery::update_values() {  //This function maps all the values fetche
     datalayer_battery->status.max_charge_power_W = battery_BEV_available_power_longterm_charge;
 
 #ifndef SMALL_FLASH_DEVICE
-    // Own build: with SOC_Havrla on Disable only the BMS limits are used
-    if (user_selected_bmw_i3_soc_havrla != 0) {
-      apply_havrla_power_limits();
-    }
+    apply_havrla_power_limits();
 #endif  // SMALL_FLASH_DEVICE
   } else {
     datalayer_battery->status.max_discharge_power_W = 0;
