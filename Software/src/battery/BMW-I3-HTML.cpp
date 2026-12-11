@@ -11,6 +11,13 @@ static const char* safeArrayAccess(const char* const arr[], size_t arrSize, int 
 
 String BmwI3HtmlRenderer::get_status_html() {
   String content;
+#ifndef SMALL_FLASH_DEVICE
+  if (batt.crash_flag_active()) {
+    content +=
+        "<h4 style='color:#ff5252;'>SME crash flag active (DTC 21F0A3): the high voltage battery stays disabled "
+        "until the flag is cleared</h4>";
+  }
+#endif
 
   content += "<h4>SOC raw: " + String(batt.SOC_raw()) + "</h4>";
   content += "<h4>SOC dash: " + String(batt.SOC_dash()) + "</h4>";

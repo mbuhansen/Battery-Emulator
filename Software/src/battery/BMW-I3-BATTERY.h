@@ -64,6 +64,10 @@ class BmwI3Battery : public CanBattery {
   uint8_t contactor_release_value() { return contactor_release; }
   // Negative response code of the last read, 0 when the SME answered with the value
   uint8_t contactor_release_nrc() { return contactor_release_nrc_code; }
+  // DTC 21F0A3 (SME crash flag) was among the failed or confirmed DTCs of the last DTC read. Checked once
+  // after startup without filling the DTC table, and again on every Read DTC.
+  bool crash_flag_active() { return crash_flag; }
+  static constexpr uint32_t DTC_SME_CRASH_FLAG = 0x21F0A3;
 #endif  // SMALL_FLASH_DEVICE
 
   // SOC% raw battery value. Might not always reach 100%
@@ -128,6 +132,9 @@ class BmwI3Battery : public CanBattery {
 #ifndef SMALL_FLASH_DEVICE
   bool UserRequestDTCread = false;
   bool dtc_answer_done = false;
+  bool dtc_for_table = false;   // the running DTC read is the user's, not the crash flag check
+  bool crash_check_due = true;  // one DTC read after startup, only to look for the crash flag
+  bool crash_flag = false;
 
   uint8_t contactor_release = 0;
   uint8_t contactor_release_nrc_code = 0;

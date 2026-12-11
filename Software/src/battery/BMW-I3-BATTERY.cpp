@@ -383,9 +383,22 @@ bool BmwI3Battery::collect_uds_answer(const CAN_frame& rx_frame) {
 void BmwI3Battery::handle_dtc_answer() {
   DATALAYER_BATTERY_DTC_TYPE& dtc = datalayer_battery->dtc;
   dtc_answer_done = true;
-  dtc.dtc_last_read_millis = millis();
   const uint16_t kept = uds_rx_length < UDS_RX_MAX ? uds_rx_length : UDS_RX_MAX;
-  if (kept < 3 || uds_rx[0] != 0x59 || uds_rx[1] != 0x02) {
+  const bool valid = kept >= 3 && uds_rx[0] == 0x59 && uds_rx[1] == 0x02;
+  if (valid) {
+    crash_flag = false;
+    for (uint16_t offset = 3; offset + 3 < kept; offset += 4) {
+      const uint32_t code = ((uint32_t)uds_rx[offset] << 16) | ((uint32_t)uds_rx[offset + 1] << 8) | uds_rx[offset + 2];
+      if (code == DTC_SME_CRASH_FLAG && uds_rx[offset + 3] != 0) {
+        crash_flag = true;
+      }
+    }
+  }
+  if (!dtc_for_table) {
+    return;  // the crash flag check after startup leaves the DTC table alone
+  }
+  dtc.dtc_last_read_millis = millis();
+  if (!valid) {
     dtc.dtc_read_failed = true;
     return;
   }
@@ -1455,6 +1468,14 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
             cmdState = CONTACTOR_RELEASE;
             break;
           }
+          if (crash_check_due) {
+            crash_check_due = false;
+            dtc_for_table = false;
+            dtc_answer_done = false;
+            start_uds_request(&BMW_6F1_READ_DTC);
+            cmdState = READ_DTC_WAIT;
+            break;
+          }
 #endif
           transmit_can_frame(&BMW_6F1_SOC);
           cmdState = SOC;
@@ -1465,7 +1486,7 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
           if (uds_answer_pending(currentMillis)) {
             break;  // the SME is still working on it
           }
-          if (cmdState == READ_DTC_WAIT && !dtc_answer_done) {
+          if (cmdState == READ_DTC_WAIT && !dtc_answer_done && dtc_for_table) {
             datalayer_battery->dtc.dtc_last_read_millis = currentMillis;
             datalayer_battery->dtc.dtc_read_failed = true;
           }
@@ -1475,6 +1496,7 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
           break;
         case READ_DTC:
 #ifndef SMALL_FLASH_DEVICE
+          dtc_for_table = true;
           dtc_answer_done = false;
           start_uds_request(&BMW_6F1_READ_DTC);
           cmdState = READ_DTC_WAIT;
