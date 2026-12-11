@@ -141,6 +141,63 @@ String BmwI3HtmlRenderer::get_dtc_html() {
 #endif  // SMALL_FLASH_DEVICE
 
 #ifndef SMALL_FLASH_DEVICE
+static uint32_t be32(const uint8_t* d) {
+  return ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) | ((uint32_t)d[2] << 8) | d[3];
+}
+
+static void add_duration(String& out, uint32_t seconds) {
+  if (seconds < 3600) {
+    out += String(seconds / 60) + " min";
+  } else {
+    out += String(seconds / 3600) + " h " + String((seconds % 3600) / 60) + " min";
+  }
+}
+
+// Layouts worked out by comparing reads before and after an offline balancing: one balancing added a
+// record to 0xDDC9 and 0xDDC8 and counted one up in 0xDDC6 and 0xDDC7. Returns false for the PIDs
+// whose layout is not known, which are then shown as raw bytes only.
+static bool decode_sym_did(String& out, uint16_t did, const uint8_t* d, uint8_t n) {
+  switch (did) {
+    case 0xDDC9: {  // 5 records, newest first: uint32 duration s, uint32 SME time s, flag
+      bool any = false;
+      for (uint8_t i = 0; i + 9 <= n; i += 9) {
+        const uint32_t seconds = be32(&d[i]);
+        if (seconds == 0 && be32(&d[i + 4]) == 0) {
+          continue;
+        }
+        out += any ? ", " : "";
+        add_duration(out, seconds);
+        any = true;
+      }
+      out += any ? " (newest first)" : "none recorded";
+      return true;
+    }
+    case 0xDDC8:  // the last 5 values, newest first, 0.01 %
+      for (uint8_t i = 0; i + 2 <= n; i += 2) {
+        out += (i ? " / " : "") + String((((uint16_t)d[i] << 8) | d[i + 1]) / 100.0f, 2);
+      }
+      out += " % (newest first)";
+      return true;
+    case 0xDDC6:  // count per duration class: one uint16, then uint32 values
+      if (n < 2) {
+        return false;
+      }
+      out += "counts " + String(((uint16_t)d[0] << 8) | d[1]);
+      for (uint8_t i = 2; i + 4 <= n; i += 4) {
+        out += ", " + String(be32(&d[i]));
+      }
+      return true;
+    case 0xDDC7:  // count per class of cells to balance, uint16 values
+      out += "counts ";
+      for (uint8_t i = 0; i + 2 <= n; i += 2) {
+        out += (i ? ", " : "") + String(((uint16_t)d[i] << 8) | d[i + 1]);
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
 // The balancing history gets a panel of its own, above the Start/Stop Balancing button. The
 // Erase DTC button that follows is moved out of it into a panel of its own again.
 String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
@@ -151,7 +208,7 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
     content += "<h4>Cell delta now: " + String(batt.cell_delta_mV()) + " mV</h4>";
     content +=
         "<p style='color:#bbb;'>Balancing history from the BMS, read after startup, after offline balancing "
-        "and every 5 minutes. Raw bytes, not decoded yet.</p>";
+        "and every 5 minutes.</p>";
     char hex[8];
     for (uint8_t i = 0; i < BmwI3Battery::SYM_DID_COUNT; i++) {
       const BmwI3Battery::SymDidRead& r = batt.sym_read(i);
@@ -163,6 +220,9 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
         snprintf(hex, sizeof(hex), "%02X", r.nrc);
         content += "Negative response 0x" + String(hex);
       } else {
+        // Decoded value where the layout is known, with the raw bytes below it to check against
+        const bool decoded = decode_sym_did(content, r.did, r.data, r.stored);
+        content += decoded ? "</h4><p style='margin:0 0 .6em;color:#999;font-size:.85em;'>" : "";
         content += "<span style='font-family:monospace;'>";
         for (uint8_t j = 0; j < r.stored; j++) {
           snprintf(hex, sizeof(hex), "%02X ", r.data[j]);
@@ -173,6 +233,8 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
           content += ", first " + String(r.stored) + " shown";
         }
         content += ", " + String((millis() - r.read_ms) / 1000) + " s ago)";
+        content += decoded ? "</p>" : "</h4>";
+        continue;
       }
       content += "</h4>";
     }
