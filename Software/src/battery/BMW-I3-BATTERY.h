@@ -138,6 +138,8 @@ class BmwI3Battery : public CanBattery {
   bool supports_uds_console() { return true; }
   const char* queue_uds_request(const uint8_t* data, uint8_t len);
   String uds_response_text();
+  // Outcome of the last Start/Stop Balancing session, empty when there was none since startup
+  String balancing_session_text();
 #endif  // SMALL_FLASH_DEVICE
 
   // Contactor-engagement watchdog state for the web UI
@@ -194,6 +196,15 @@ class BmwI3Battery : public CanBattery {
   CAN_frame BMW_6F1_SYM = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6F1, .data = {0x07, 0x03, 0x22, 0x00, 0x00}};
   void send_sym_request();
   void handle_sym_response();
+
+  // Last balancing session: the SME time of the newest 0xDDC9 record at Start Balancing. A different
+  // newest record read after Stop Balancing means the pack balanced during the session.
+  enum BalancingSession : uint8_t { SESSION_NONE, SESSION_RUNNING, SESSION_ENDED };
+  BalancingSession balancing_session = SESSION_NONE;
+  bool session_ref_valid = false;
+  uint32_t session_ref_sme_time = 0;
+  unsigned long session_end_ms = 0;
+  const SymDidRead* last_balancings();  // the 0xDDC9 entry, if it holds at least one record
 
   // UDS console: one request from the web page, sent in a 640 ms polling slot of its own
   enum UdsConsoleState : uint8_t { UDS_IDLE, UDS_QUEUED, UDS_WAITING, UDS_DONE, UDS_NO_ANSWER };
