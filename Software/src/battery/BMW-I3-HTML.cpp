@@ -194,8 +194,8 @@ static bool decode_sym_did(String& out, uint16_t did, const uint8_t* d, uint8_t 
   }
 }
 
-// The balancing history gets a panel of its own, above the Start/Stop Balancing button. The
-// Erase DTC button that follows is moved out of it into a panel of its own again.
+// The balancing history gets a panel of its own, above the Start/Stop Balancing button. Read and
+// Erase DTC come before it (own build button order) and stay under the DTC table.
 String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
   String content;
   if (strcmp(identifier, "startBalancing") == 0 || strcmp(identifier, "endBalancing") == 0) {
@@ -240,7 +240,7 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
     }
     // UDS console: any read request to the BMS, the answer polled until it is in
     content +=
-        "<h4>UDS request (hex): <input id='udsIn' value='22 DF E2' size='16'> "
+        "<h4>UDS request (hex): <input id='udsIn' value='22 DD 61' size='16'> "
         "<button onclick='udsSend()'>Send</button></h4>"
         "<p style='color:#bbb;'>Read only: 22, 19, 31 03, 10 01, 10 03, 3E 00</p>"
         "<pre id='udsOut' style='white-space:pre-wrap;'></pre>"
@@ -252,8 +252,6 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
         "fetch('/udsRequest?battery='+b+'&data='+encodeURIComponent(document.getElementById('udsIn').value),"
         "{method:'PUT'}).then(function(r){return r.text().then(function(t){o.textContent=t;"
         "if(r.ok)setTimeout(p,700)})})}</script>";
-  } else if (strcmp(identifier, "resetDTC") == 0) {
-    content += "</div><div class='battery-panel'>";
   }
   return content;
 }

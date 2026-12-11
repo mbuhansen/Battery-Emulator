@@ -377,7 +377,7 @@ bool BmwI3Battery::collect_uds_answer(const CAN_frame& rx_frame) {
   return true;
 }
 
-// Answer to 19 02 FF: 59 02 <availability mask>, then 3 bytes code and 1 byte status per DTC
+// Answer to 19 02 09: 59 02 <availability mask>, then 3 bytes code and 1 byte status per DTC
 void BmwI3Battery::handle_dtc_answer() {
   DATALAYER_BATTERY_DTC_TYPE& dtc = datalayer_battery->dtc;
   dtc_answer_done = true;
