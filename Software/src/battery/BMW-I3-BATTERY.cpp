@@ -311,9 +311,19 @@ uint8_t BmwI3Battery::increment_alive_counter(uint8_t counter) {
   return counter;
 }
 
+#ifndef SMALL_FLASH_DEVICE
+static uint32_t sme_be32(const uint8_t* d);
+#endif
+
 void BmwI3Battery::initiate_balancing() {
   UserRequestBalancing = REQUESTED;
   UserRequestBalancingMillis = millis();
+#ifndef SMALL_FLASH_DEVICE
+  const SymDidRead* r = last_balancings();
+  session_ref_valid = r != nullptr;
+  session_ref_sme_time = r ? sme_be32(&r->data[4]) : 0;
+  balancing_session = SESSION_RUNNING;
+#endif
 }
 
 #ifndef SMALL_FLASH_DEVICE
@@ -416,6 +426,49 @@ void BmwI3Battery::handle_contactor_release_answer() {
     return;
   }
   contactor_release_answer_ms = millis();
+}
+
+static uint32_t sme_be32(const uint8_t* d) {
+  return ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) | ((uint32_t)d[2] << 8) | d[3];
+}
+
+const BmwI3Battery::SymDidRead* BmwI3Battery::last_balancings() {
+  for (uint8_t i = 0; i < SYM_DID_COUNT; i++) {
+    const SymDidRead& r = sym_reads[i];
+    if (r.did == 0xDDC9) {
+      return (r.read_ms != 0 && r.nrc == 0 && r.stored >= 9) ? &r : nullptr;
+    }
+  }
+  return nullptr;
+}
+
+String BmwI3Battery::balancing_session_text() {
+  switch (balancing_session) {
+    case SESSION_NONE:
+      return String();
+    case SESSION_RUNNING:
+      return "running";
+    default:
+      break;
+  }
+  const SymDidRead* r = last_balancings();
+  if (!r || (long)(r->read_ms - session_end_ms) <= 0) {
+    return "checking...";  // 0xDDC9 not read again since Stop Balancing
+  }
+  if (!session_ref_valid) {
+    return "unknown, the balancing history was not read before Start";
+  }
+  if (sme_be32(&r->data[4]) == session_ref_sme_time) {
+    return "no balancing recorded";
+  }
+  const uint32_t seconds = sme_be32(&r->data[0]);
+  String text = "successful, balanced ";
+  if (seconds < 3600) {
+    text += String(seconds / 60) + " min";
+  } else {
+    text += String(seconds / 3600) + " h " + String((seconds % 3600) / 60) + " min";
+  }
+  return text;
 }
 
 void BmwI3Battery::send_sym_request() {
@@ -550,6 +603,10 @@ void BmwI3Battery::end_balancing() {
   battery_info_available = false;
 #ifndef SMALL_FLASH_DEVICE
   sym_poll_due = true;  // read what the SME logged about the balancing it just did
+  if (balancing_session == SESSION_RUNNING) {
+    balancing_session = SESSION_ENDED;
+    session_end_ms = millis();
+  }
 #endif
   set_event(EVENT_BALANCING_END, 0, battery_index);
 }
