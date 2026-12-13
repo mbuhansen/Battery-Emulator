@@ -530,11 +530,19 @@ const char* BmwI3Battery::queue_uds_request(const uint8_t* data, uint8_t len) {
     case 0x3E:  // Tester present
       allowed = len == 2 && data[1] == 0x00;
       break;
+    case 0x2E:  // Test build: only 2E DD 78 01 = SOC_REKALIBRIERUNG, SME requires open contactors
+      if (len == 4 && data[1] == 0xDD && data[2] == 0x78 && data[3] == 0x01) {
+        if (battery_status_disconnecting_switch != 0) {
+          return "SOC recalibration only with open contactors";
+        }
+        allowed = true;
+      }
+      break;
     default:
       break;
   }
   if (!allowed) {
-    return "Only reading is allowed: 22, 19, 31 03, 10 01, 10 03 and 3E 00";
+    return "Only reading is allowed: 22, 19, 31 03, 10 01, 10 03 and 3E 00 (plus 2E DD 78 01)";
   }
   if (uds_state.load() == UDS_WAITING) {
     return "Busy with the previous request";

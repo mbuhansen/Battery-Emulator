@@ -232,7 +232,7 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
     content +=
         "<h4>UDS request (hex): <input id='udsIn' value='22 DD 61' size='16'> "
         "<button onclick='udsSend()'>Send</button></h4>"
-        "<p style='color:#bbb;'>Read only: 22, 19, 31 03, 10 01, 10 03, 3E 00</p>"
+        "<p style='color:#bbb;'>Read only: 22, 19, 31 03, 10 01, 10 03, 3E 00. Test: 2E DD 78 01 (SOC recal)</p>"
         "<pre id='udsOut' style='white-space:pre-wrap;'></pre>"
         "<script>function udsSend(){var b=new URLSearchParams(location.search).get('battery')||'1',"
         "o=document.getElementById('udsOut'),n=0;"
