@@ -99,6 +99,8 @@ class BmwI3Battery : public CanBattery {
   uint8_t ST_isolation() { return battery_status_warning_isolation; }
   // Status cold shutoff valve, 0 OK, 1 Short circuit to GND, 2 Short circuit to 12V, 3 Line break, 6 Driver error, 12 Stuck, 13 Stuck, 15 Invalid Signal
   uint8_t ST_cold_shutoff_valve() { return battery_status_cold_shutoff_valve; }
+  // Actual heating power of the HV battery heater from 0x2FF, 0-4094 W
+  uint16_t heating_power_W() { return battery_actual_value_power_heating; }
   // Status balancing
   uint8_t ST_balancing_status() { return UserRequestBalancing; }
   // Charge-abort request from the battery via 0x431 RQ_ABRT_CHGNG
