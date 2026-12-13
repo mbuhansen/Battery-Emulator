@@ -41,12 +41,12 @@ std::vector<BatteryCommand> battery_commands = {
      [](Battery* b) { b->read_DTC(); }, true},
     {"resetDTC", "Erase DTC", "erase DTCs?", [](Battery* b) { return b && b->supports_reset_DTC(); },
      [](Battery* b) { b->reset_DTC(); }, true},
-    {"startBalancing", "Balancing",
+    {"startBalancing", "Offline balancing (power off)",
      "continue? Please charge battery fully for this to work. After a couple of minutes, battery will sleep and do "
      "balancing. It often takes many hours. There will be no progress indication.",
      [](Battery* b) { return b && b->supports_balancing() && !b->is_balancing_active(); },
      [](Battery* b) { b->initiate_balancing(); }},
-    {"endBalancing", "Stop Balancing Mode", "end offline balancing?",
+    {"endBalancing", "Stop offline balancing", "end offline balancing?",
      [](Battery* b) { return b && b->supports_balancing() && b->is_balancing_active(); },
      [](Battery* b) { b->end_balancing(); }},
 #ifndef SMALL_FLASH_DEVICE
