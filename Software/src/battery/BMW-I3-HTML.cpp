@@ -216,6 +216,13 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
     }
     content +=
         "<h4>Balancing status: " + String(safeArrayAccess(balancingText, 16, batt.ST_balancing_status())) + "</h4>";
+    const String online = batt.online_balancing_text();
+    if (online.length()) {
+      content += "<h4>Online balancing: " + online + "</h4>";
+      if (batt.online_balancing_changing()) {
+        content += "<script>setTimeout(function(){location.reload();},5000);</script>";
+      }
+    }
     // Balancing history from the SME, read after startup and after offline balancing
     for (uint8_t i = 0; i < BmwI3Battery::SYM_DID_COUNT; i++) {
       const BmwI3Battery::SymDidRead& r = batt.sym_read(i);
