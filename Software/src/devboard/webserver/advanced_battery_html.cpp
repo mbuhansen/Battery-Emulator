@@ -36,7 +36,7 @@ std::vector<BatteryCommand> battery_commands = {
      [](Battery* b) { return b && b->supports_reset_NVROL(); }, [](Battery* b) { b->reset_NVROL(); }},
     {"resetContactor", "Perform contactor reset", "reset contactors?",
      [](Battery* b) { return b && b->supports_contactor_reset(); }, [](Battery* b) { b->reset_contactor(); }},
-    // Own build: Read DTC left of Erase DTC
+    // Read DTC left of Erase DTC, so both stay under the DTC table
     {"readDTC", "Read DTC", nullptr, [](Battery* b) { return b && b->supports_read_DTC(); },
      [](Battery* b) { b->read_DTC(); }, true},
     {"resetDTC", "Erase DTC", "erase DTCs?", [](Battery* b) { return b && b->supports_reset_DTC(); },
