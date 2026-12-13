@@ -1174,6 +1174,12 @@ void BmwI3Battery::update_values() {  //This function maps all the values fetche
     datalayer_battery->status.balancing_status = BALANCING_STATUS_ACTIVE;
     datalayer_battery->status.offline_balancing = true;  // Inter-unit Controller/Node balancing is active.
   }
+#ifndef SMALL_FLASH_DEVICE
+  if (is_online_balancing_active()) {
+    // Online balancing opens the contactors too, so the Inter-unit Controller takes this pack out as well
+    datalayer_battery->status.offline_balancing = true;
+  }
+#endif  // SMALL_FLASH_DEVICE
 
   if (!battery_awake) {
     if (datalayer_battery->status.offline_balancing) {
