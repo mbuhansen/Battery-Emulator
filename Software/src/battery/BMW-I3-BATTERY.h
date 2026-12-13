@@ -76,6 +76,18 @@ class BmwI3Battery : public CanBattery {
   bool soc_calibration_running() { return soc_cal_step != CAL_IDLE && soc_cal_step < CAL_DONE; }
   // Progress or outcome of the last SOC calibration, empty when there was none since startup
   String soc_calibration_text();
+
+  // Online balancing buttons: power to 0 W, contactors open, then the SME balances while it stays awake
+  // (31 01 AD 6B, SYMMETRIERUNG) until it reports done or Stop is pressed. The routine status
+  // (31 03 AD 6B) is read every 10 s: 01 balancing, 02 not allowed (contactors closed), 03 not balancing.
+  bool supports_online_balancing() { return true; }
+  bool is_online_balancing_active() { return ob_step != OB_IDLE && ob_step < OB_DONE; }
+  void start_online_balancing() { ob_start_requested = true; }
+  void stop_online_balancing() { ob_stop_requested = true; }
+  // Starting or stopping: the panel reloads itself meanwhile
+  bool online_balancing_changing() { return (ob_step >= OB_STOP_POWER && ob_step <= OB_START) || ob_step == OB_STOP; }
+  // Progress or outcome of the last online balancing, empty when there was none since startup
+  String online_balancing_text();
 #endif  // SMALL_FLASH_DEVICE
 
   // SOC% raw battery value. Might not always reach 100%
@@ -253,8 +265,6 @@ class BmwI3Battery : public CanBattery {
   int32_t soc_cal_before = -1;  // raw SOC 0xDDC4 in 0.01 %, -1 = not read
   int32_t soc_cal_after = -1;
   unsigned long soc_cal_step_ms = 0;
-  bool soc_cal_answered = false;     // the SME answered the request of the current SOC_CAL slot
-  uint8_t soc_cal_resume_state = 0;  // CmdState where polling goes on after the SOC_CAL slot
   bool soc_cal_holds_contactors_open() { return soc_cal_step >= CAL_OPENING && soc_cal_step <= CAL_READ_AFTER; }
   bool soc_cal_wants_uds() {
     return soc_cal_step == CAL_READ_BEFORE || soc_cal_step == CAL_WRITE || soc_cal_step == CAL_READ_AFTER;
@@ -263,6 +273,60 @@ class BmwI3Battery : public CanBattery {
   void soc_cal_fail(SocCalFailure failure);
   void run_soc_calibration(unsigned long currentMillis);
   void handle_soc_cal_answer();
+
+  // Online balancing, run from transmit_can(). The steps keep this order: the code compares them.
+  enum OnlineBalancingStep : uint8_t {
+    OB_IDLE,
+    OB_STOP_POWER,  // power limits 0 W, wait for the current to drop
+    OB_OPENING,     // 0x10B open, wait for the SME to report open contactors
+    OB_START,       // 31 01 AD 6B
+    OB_RUNNING,     // 31 03 AD 6B every OB_POLL_MS
+    OB_STOP,        // 31 02 AD 6B
+    OB_DONE,
+    OB_FAILED
+  };
+  enum OnlineBalancingEnd : uint8_t {
+    OB_END_NONE,
+    OB_END_USER,         // Stop pressed
+    OB_END_FINISHED,     // status 03 after it had been balancing
+    OB_END_NOT_NEEDED,   // status 03 from the start: the SME sees nothing to balance
+    OB_END_NOT_ALLOWED,  // status 02
+    OB_END_NO_ANSWER,
+    OB_END_OFFLINE,   // offline balancing was started meanwhile
+    OB_END_BUSY,      // offline balancing or SOC calibration was running
+    OB_END_NOT_OPEN,  // contactors did not open
+    OB_END_REFUSED    // negative answer to the start
+  };
+  static constexpr unsigned long OB_POLL_MS = 10000;
+  static constexpr unsigned long OB_NOT_NEEDED_MS = 30000;
+  static constexpr uint8_t OB_MAX_MISSED_ANSWERS = 3;
+  volatile bool ob_start_requested = false;  // set by the buttons, taken by transmit_can()
+  volatile bool ob_stop_requested = false;
+  volatile OnlineBalancingStep ob_step = OB_IDLE;
+  volatile OnlineBalancingEnd ob_end = OB_END_NONE;
+  uint8_t ob_nrc = 0;              // negative response code behind OB_END_REFUSED
+  uint8_t ob_missed_answers = 0;   // status reads in a row without an answer
+  bool ob_seen_balancing = false;  // the SME reported 01 at least once
+  unsigned long ob_step_ms = 0;
+  unsigned long ob_started_ms = 0;    // when the SME accepted the start
+  unsigned long ob_balancing_ms = 0;  // when the SME first reported 01
+  unsigned long ob_ended_ms = 0;
+  unsigned long ob_poll_ms = 0;  // last status read
+  bool ob_holds_contactors_open() { return ob_step >= OB_OPENING && ob_step <= OB_STOP; }
+  void ob_set_step(OnlineBalancingStep step);
+  void ob_finish(OnlineBalancingEnd end, bool stop_sme);
+  void run_online_balancing(unsigned long currentMillis);
+  void handle_online_balancing_answer();
+  void online_balancing_no_answer();
+  const CAN_frame* online_balancing_request(unsigned long currentMillis);
+
+  // SOC calibration and online balancing share one UDS slot in the 640 ms polling
+  enum UdsJob : uint8_t { JOB_SOC_CAL, JOB_ONLINE_BALANCING };
+  UdsJob uds_job = JOB_SOC_CAL;      // whose request the current UDS_JOB slot carries
+  bool uds_job_answered = false;     // the SME answered the request of the current UDS_JOB slot
+  uint8_t uds_job_resume_state = 0;  // CmdState where polling goes on after the UDS_JOB slot
+  // SOC calibration or online balancing keeps the contactors open on purpose
+  bool contactors_held_open() { return soc_cal_holds_contactors_open() || ob_holds_contactors_open(); }
 
 #endif  // SMALL_FLASH_DEVICE
   enum BalancingState { NONE, REQUESTED, STARTING, EXECUTING };
@@ -371,7 +435,7 @@ class BmwI3Battery : public CanBattery {
     READ_DTC_WAIT,
     CONTACTOR_RELEASE,
     SYM_INFO,
-    SOC_CAL,  // a SOC calibration request takes one slot, then polling goes on where it was
+    UDS_JOB,  // a SOC calibration or online balancing request takes one slot, then polling goes on
     OFF
   };
 
@@ -576,6 +640,21 @@ class BmwI3Battery : public CanBattery {
                                                   .DLC = 6,
                                                   .ID = 0x6F1,
                                                   .data = {0x07, 0x04, 0x2E, 0xDD, 0x78, 0x01}};
+  static constexpr CAN_frame BMW_6F1_BAL_START = {.FD = false,
+                                                  .ext_ID = false,
+                                                  .DLC = 6,
+                                                  .ID = 0x6F1,
+                                                  .data = {0x07, 0x04, 0x31, 0x01, 0xAD, 0x6B}};
+  static constexpr CAN_frame BMW_6F1_BAL_STATUS = {.FD = false,
+                                                   .ext_ID = false,
+                                                   .DLC = 6,
+                                                   .ID = 0x6F1,
+                                                   .data = {0x07, 0x04, 0x31, 0x03, 0xAD, 0x6B}};
+  static constexpr CAN_frame BMW_6F1_BAL_STOP = {.FD = false,
+                                                 .ext_ID = false,
+                                                 .DLC = 6,
+                                                 .ID = 0x6F1,
+                                                 .data = {0x07, 0x04, 0x31, 0x02, 0xAD, 0x6B}};
   static constexpr CAN_frame BMW_6F1_SOC_RAW = {.FD = false,
                                                 .ext_ID = false,
                                                 .DLC = 5,

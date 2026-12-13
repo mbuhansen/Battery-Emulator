@@ -539,7 +539,7 @@ void BmwI3Battery::run_soc_calibration(unsigned long currentMillis) {
       soc_cal_nrc = 0;
       soc_cal_before = -1;
       soc_cal_after = -1;
-      if (UserRequestBalancing != NONE) {
+      if (UserRequestBalancing != NONE || is_online_balancing_active()) {
         soc_cal_fail(CAL_FAIL_BALANCING);
       } else {
         soc_cal_set_step(CAL_STOP_POWER);
@@ -576,9 +576,8 @@ void BmwI3Battery::run_soc_calibration(unsigned long currentMillis) {
   }
 }
 
-// The answer to the request of the SOC_CAL slot: 62 DD C4 <SOC 0.01 %> <plausibility>, or 6E DD 78
+// The answer to the SOC calibration request of the UDS_JOB slot: 62 DD C4 <SOC 0.01 %> <plausibility>, or 6E DD 78
 void BmwI3Battery::handle_soc_cal_answer() {
-  soc_cal_answered = true;
   if (uds_rx_length >= 3 && uds_rx[0] == 0x7F) {
     soc_cal_nrc = uds_rx[2];
     soc_cal_fail(soc_cal_step == CAL_WRITE ? CAL_FAIL_REFUSED : CAL_FAIL_READ);
@@ -609,6 +608,202 @@ void BmwI3Battery::handle_soc_cal_answer() {
       break;
     default:
       break;
+  }
+}
+
+void BmwI3Battery::ob_set_step(OnlineBalancingStep step) {
+  ob_step = step;
+  ob_step_ms = millis();
+}
+
+// Ends the online balancing. stop_sme sends 31 02 AD 6B first, once the SME has been asked to start.
+void BmwI3Battery::ob_finish(OnlineBalancingEnd end, bool stop_sme) {
+  ob_end = end;
+  ob_ended_ms = millis();
+  if (stop_sme) {
+    ob_set_step(OB_STOP);
+  } else {
+    ob_set_step(end >= OB_END_BUSY ? OB_FAILED : OB_DONE);
+  }
+}
+
+// Timed steps of the online balancing. The UDS requests are sent from the 640 ms polling slot.
+void BmwI3Battery::run_online_balancing(unsigned long currentMillis) {
+  if (ob_start_requested) {
+    ob_start_requested = false;
+    if (!is_online_balancing_active()) {
+      ob_end = OB_END_NONE;
+      ob_nrc = 0;
+      ob_missed_answers = 0;
+      ob_seen_balancing = false;
+      if (UserRequestBalancing != NONE || soc_calibration_running()) {
+        ob_finish(OB_END_BUSY, false);
+      } else {
+        ob_set_step(OB_STOP_POWER);
+      }
+    }
+  }
+  if (ob_stop_requested) {
+    ob_stop_requested = false;
+    if (ob_step == OB_STOP_POWER || ob_step == OB_OPENING) {
+      ob_finish(OB_END_USER, false);  // the SME was not asked yet
+    } else if (ob_step == OB_START || ob_step == OB_RUNNING) {
+      ob_finish(OB_END_USER, true);
+    }
+  }
+  if (is_online_balancing_active() && UserRequestBalancing != NONE) {
+    ob_finish(OB_END_OFFLINE, false);  // offline balancing takes over and lets the battery sleep
+    return;
+  }
+  const unsigned long elapsed = currentMillis - ob_step_ms;
+  switch (ob_step) {
+    case OB_STOP_POWER:
+      if ((battery_current > -SOC_CAL_IDLE_CURRENT_DA && battery_current < SOC_CAL_IDLE_CURRENT_DA) ||
+          elapsed >= SOC_CAL_STOP_POWER_MAX_MS) {
+        ob_set_step(OB_OPENING);
+      }
+      break;
+    case OB_OPENING:
+      if (battery_status_disconnecting_switch == 0) {
+        ob_set_step(OB_START);
+      } else if (elapsed >= SOC_CAL_OPEN_TIMEOUT_MS) {
+        ob_finish(OB_END_NOT_OPEN, false);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+// The request the online balancing wants to send now, if any
+const CAN_frame* BmwI3Battery::online_balancing_request(unsigned long currentMillis) {
+  switch (ob_step) {
+    case OB_START:
+      return &BMW_6F1_BAL_START;
+    case OB_RUNNING:
+      return (currentMillis - ob_poll_ms >= OB_POLL_MS) ? &BMW_6F1_BAL_STATUS : nullptr;
+    case OB_STOP:
+      return &BMW_6F1_BAL_STOP;
+    default:
+      return nullptr;
+  }
+}
+
+// The answer to the request of the UDS_JOB slot: 71 01 AD 6B, 71 03 AD 6B <status> or 71 02 AD 6B
+void BmwI3Battery::handle_online_balancing_answer() {
+  const unsigned long now = millis();
+  switch (ob_step) {
+    case OB_START:
+      if (uds_rx_length >= 4 && uds_rx[0] == 0x71 && uds_rx[1] == 0x01 && uds_rx[2] == 0xAD && uds_rx[3] == 0x6B) {
+        ob_started_ms = now;
+        ob_poll_ms = now;
+        ob_set_step(OB_RUNNING);
+      } else {
+        ob_nrc = (uds_rx_length >= 3 && uds_rx[0] == 0x7F) ? uds_rx[2] : 0;
+        ob_finish(OB_END_REFUSED, false);
+      }
+      break;
+    case OB_RUNNING:
+      if (uds_rx_length >= 5 && uds_rx[0] == 0x71 && uds_rx[1] == 0x03 && uds_rx[2] == 0xAD && uds_rx[3] == 0x6B) {
+        ob_missed_answers = 0;
+        switch (uds_rx[4]) {
+          case 0x01:
+            if (!ob_seen_balancing) {
+              ob_seen_balancing = true;
+              ob_balancing_ms = now;
+            }
+            break;
+          case 0x02:
+            ob_finish(OB_END_NOT_ALLOWED, true);
+            break;
+          case 0x03:
+            if (ob_seen_balancing) {
+              ob_finish(OB_END_FINISHED, true);
+            } else if (now - ob_started_ms >= OB_NOT_NEEDED_MS) {
+              ob_finish(OB_END_NOT_NEEDED, true);
+            }
+            break;
+          default:
+            break;
+        }
+      }
+      break;
+    case OB_STOP:
+      ob_set_step(OB_DONE);  // whatever the SME answered, the contactors are let go
+      break;
+    default:
+      break;
+  }
+}
+
+void BmwI3Battery::online_balancing_no_answer() {
+  switch (ob_step) {
+    case OB_START:
+      ob_finish(OB_END_NO_ANSWER, false);
+      break;
+    case OB_RUNNING:
+      if (++ob_missed_answers >= OB_MAX_MISSED_ANSWERS) {
+        ob_finish(OB_END_NO_ANSWER, true);
+      }
+      break;
+    case OB_STOP:
+      ob_set_step(OB_DONE);
+      break;
+    default:
+      break;
+  }
+}
+
+static String ob_minutes(unsigned long ms) {
+  const unsigned long minutes = ms / 60000;
+  if (minutes < 60) {
+    return String(minutes) + " min";
+  }
+  return String(minutes / 60) + " h " + String(minutes % 60) + " min";
+}
+
+String BmwI3Battery::online_balancing_text() {
+  const unsigned long now = millis();
+  switch (ob_step) {
+    case OB_IDLE:
+      return String();
+    case OB_STOP_POWER:
+      return "starting: stopping power";
+    case OB_OPENING:
+      return "starting: opening contactors";
+    case OB_START:
+      return "starting: asking the SME";
+    case OB_RUNNING:
+      return ob_seen_balancing ? "balancing for " + ob_minutes(now - ob_balancing_ms)
+                               : String("waiting for the SME to start");
+    case OB_STOP:
+      return "stopping";
+    default:
+      break;
+  }
+  const String balanced = ob_seen_balancing ? ", balanced " + ob_minutes(ob_ended_ms - ob_balancing_ms) : String();
+  switch (ob_end) {
+    case OB_END_USER:
+      return "stopped" + balanced;
+    case OB_END_FINISHED:
+      return "finished by the SME" + balanced;
+    case OB_END_NOT_NEEDED:
+      return "the SME saw nothing to balance";
+    case OB_END_NOT_ALLOWED:
+      return "not allowed by the SME (status 02)" + balanced;
+    case OB_END_NO_ANSWER:
+      return "no answer from the SME" + balanced;
+    case OB_END_OFFLINE:
+      return "ended, offline balancing started";
+    case OB_END_BUSY:
+      return "failed: balancing or SOC calibration is running";
+    case OB_END_NOT_OPEN:
+      return "failed: contactors did not open";
+    case OB_END_REFUSED:
+      return ob_nrc ? "failed: SME refused (7F 31 " + String(ob_nrc < 0x10 ? "0" : "") + String(ob_nrc, HEX) + ")"
+                    : String("failed: unexpected answer from the SME");
+    default:
+      return "ended";
   }
 }
 
@@ -1032,7 +1227,7 @@ void BmwI3Battery::update_values() {  //This function maps all the values fetche
     datalayer_battery->status.max_charge_power_W = 0;
   }
 #ifndef SMALL_FLASH_DEVICE
-  if (soc_calibration_running()) {  // no current while the contactors open for the SOC calibration
+  if (soc_calibration_running() || is_online_balancing_active()) {  // no current while the contactors are opened
     datalayer_battery->status.max_discharge_power_W = 0;
     datalayer_battery->status.max_charge_power_W = 0;
   }
@@ -1254,9 +1449,14 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
         }
         break;
       }
-      if (cmdState == SOC_CAL) {
+      if (cmdState == UDS_JOB) {
         if (collect_uds_answer(rx_frame)) {
-          handle_soc_cal_answer();
+          uds_job_answered = true;
+          if (uds_job == JOB_SOC_CAL) {
+            handle_soc_cal_answer();
+          } else {
+            handle_online_balancing_answer();
+          }
         }
         break;
       }
@@ -1348,7 +1548,7 @@ void BmwI3Battery::monitor_contactor_engagement(unsigned long currentMillis) {
   // Contactors are intentionally open during balancing and SOC calibration - disarm the watchdog.
   bool intentionally_open = UserRequestBalancing != NONE;
 #ifndef SMALL_FLASH_DEVICE
-  intentionally_open = intentionally_open || soc_cal_holds_contactors_open();
+  intentionally_open = intentionally_open || contactors_held_open();
 #endif
   if (intentionally_open) {
     cw_state = CW_MONITOR;
@@ -1517,8 +1717,8 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
       } else if (contactor_recovery_force_open) {
         BMW_10B.data.u8[1] = 0x00;  // Open contactors - watchdog recovery pulse (precharge reset)
 #ifndef SMALL_FLASH_DEVICE
-      } else if (soc_cal_holds_contactors_open()) {
-        BMW_10B.data.u8[1] = 0x00;  // Open contactors - SOC calibration
+      } else if (contactors_held_open()) {
+        BMW_10B.data.u8[1] = 0x00;  // Open contactors - SOC calibration or online balancing
 #endif
       } else if (datalayer.system.status.system_status == FAULT) {
         BMW_10B.data.u8[1] = 0x00;  // Keep contactors open - fault condition
@@ -1687,26 +1887,42 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
 #ifndef SMALL_FLASH_DEVICE
       // A DTC read goes ahead of the normal polling, unless an SME answer is still coming
       if (UserRequestDTCread && cmdState != OFF && cmdState != CLEAR_DTC && cmdState != READ_DTC_WAIT &&
-          cmdState != SYM_INFO && cmdState != SOC_CAL && !uds_answer_pending(currentMillis)) {
+          cmdState != SYM_INFO && cmdState != UDS_JOB && !uds_answer_pending(currentMillis)) {
         cmdState = READ_DTC;
         UserRequestDTCread = false;
       }
       run_soc_calibration(currentMillis);
-      // A SOC calibration request takes one slot, or until its answer when the SME said it is coming,
-      // then polling goes on where it was
-      if (cmdState == SOC_CAL && !uds_answer_pending(currentMillis)) {
-        if (!soc_cal_answered) {
-          soc_cal_fail(CAL_FAIL_NO_ANSWER);
+      run_online_balancing(currentMillis);
+      // A SOC calibration or online balancing request takes one slot, or until its answer when the SME
+      // said it is coming, then polling goes on where it was
+      if (cmdState == UDS_JOB && !uds_answer_pending(currentMillis)) {
+        if (!uds_job_answered) {
+          if (uds_job == JOB_SOC_CAL) {
+            soc_cal_fail(CAL_FAIL_NO_ANSWER);
+          } else {
+            online_balancing_no_answer();
+          }
         }
-        cmdState = (CmdState)soc_cal_resume_state;
+        cmdState = (CmdState)uds_job_resume_state;
       }
-      if (soc_cal_wants_uds() && cmdState != OFF && cmdState != CLEAR_DTC && cmdState != READ_DTC_WAIT &&
-          cmdState != CONTACTOR_RELEASE && cmdState != SYM_INFO && cmdState != SOC_CAL &&
-          !uds_answer_pending(currentMillis)) {
-        soc_cal_resume_state = cmdState;
-        soc_cal_answered = false;
-        start_uds_request(soc_cal_step == CAL_WRITE ? &BMW_6F1_SOC_RECAL : &BMW_6F1_SOC_RAW);
-        cmdState = SOC_CAL;
+      if (cmdState != OFF && cmdState != CLEAR_DTC && cmdState != READ_DTC_WAIT && cmdState != CONTACTOR_RELEASE &&
+          cmdState != SYM_INFO && cmdState != UDS_JOB && !uds_answer_pending(currentMillis)) {
+        const CAN_frame* job_request = nullptr;
+        if (soc_cal_wants_uds()) {
+          uds_job = JOB_SOC_CAL;
+          job_request = soc_cal_step == CAL_WRITE ? &BMW_6F1_SOC_RECAL : &BMW_6F1_SOC_RAW;
+        } else if ((job_request = online_balancing_request(currentMillis)) != nullptr) {
+          uds_job = JOB_ONLINE_BALANCING;
+          if (ob_step == OB_RUNNING) {
+            ob_poll_ms = currentMillis;
+          }
+        }
+        if (job_request) {
+          uds_job_resume_state = cmdState;
+          uds_job_answered = false;
+          start_uds_request(job_request);
+          cmdState = UDS_JOB;
+        }
       }
 #endif
 
@@ -1821,7 +2037,7 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
           transmit_can_frame(&BMW_6F1_CLEAR_DTC);
           cmdState = SOC;  //jump back to normal polling
           break;
-        case SOC_CAL:  // this slot is the SOC calibration request's
+        case UDS_JOB:  // this slot is the SOC calibration or online balancing request's
           break;
         case OFF:
           break;

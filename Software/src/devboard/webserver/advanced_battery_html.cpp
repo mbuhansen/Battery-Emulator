@@ -50,6 +50,14 @@ std::vector<BatteryCommand> battery_commands = {
      [](Battery* b) { return b && b->supports_balancing() && b->is_balancing_active(); },
      [](Battery* b) { b->end_balancing(); }},
 #ifndef SMALL_FLASH_DEVICE
+    {"startOnlineBalancing", "Start online balancing",
+     "start balancing while the battery stays awake? Power is set to 0 W and the contactors are opened until it "
+     "is stopped or the battery reports it is done.",
+     [](Battery* b) { return b && b->supports_online_balancing() && !b->is_online_balancing_active(); },
+     [](Battery* b) { b->start_online_balancing(); }, true},
+    {"stopOnlineBalancing", "Stop online balancing", "stop online balancing?",
+     [](Battery* b) { return b && b->supports_online_balancing() && b->is_online_balancing_active(); },
+     [](Battery* b) { b->stop_online_balancing(); }, true},
     {"socCalibration", "SOC Calibration",
      "recalibrate the SOC? Power is set to 0 W and the contactors are opened. The battery then sets its SOC from "
      "the cell rest voltage. It takes about a minute, then the contactors may close again.",
