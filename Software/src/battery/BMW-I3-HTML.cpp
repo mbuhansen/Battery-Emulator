@@ -229,6 +229,17 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
       content += "</h4>";
     }
   }
+  if (strcmp(identifier, "socCalibration") == 0) {
+    content += "</div><div class='battery-panel'><h3>SOC calibration</h3>";
+    content += "<h4>SOC raw: " + String(batt.SOC_raw() / 100.0, 2) + " %</h4>";
+    const String cal = batt.soc_calibration_text();
+    if (cal.length()) {
+      content += "<h4>Last SOC calibration: " + cal + "</h4>";
+    }
+    if (batt.soc_calibration_running()) {
+      content += "<script>setTimeout(function(){location.reload();},5000);</script>";
+    }
+  }
   return content;
 }
 #endif  // SMALL_FLASH_DEVICE
