@@ -622,6 +622,7 @@ void BmwI3Battery::run_online_balancing(unsigned long currentMillis) {
       ob_nrc = 0;
       ob_missed_answers = 0;
       ob_seen_balancing = false;
+      ob_rest_ms = 0;
       if (UserRequestBalancing != NONE || soc_calibration_running()) {
         ob_finish(OB_END_BUSY, false);
       } else {
@@ -633,7 +634,7 @@ void BmwI3Battery::run_online_balancing(unsigned long currentMillis) {
     ob_stop_requested = false;
     if (ob_step == OB_STOP_POWER || ob_step == OB_OPENING) {
       ob_finish(OB_END_USER, false);  // the SME was not asked yet
-    } else if (ob_step == OB_START || ob_step == OB_RUNNING) {
+    } else if (ob_step == OB_START || ob_step == OB_RUNNING || ob_step == OB_REST) {
       ob_finish(OB_END_USER, true);
     }
   }
@@ -654,6 +655,11 @@ void BmwI3Battery::run_online_balancing(unsigned long currentMillis) {
         ob_set_step(OB_START);
       } else if (elapsed >= SOC_CAL_OPEN_TIMEOUT_MS) {
         ob_finish(OB_END_NOT_OPEN, false);
+      }
+      break;
+    case OB_REST:
+      if (elapsed >= OB_REST_RETRY_MS) {
+        ob_set_step(OB_START);
       }
       break;
     default:
@@ -700,7 +706,16 @@ void BmwI3Battery::handle_online_balancing_answer() {
             }
             break;
           case 0x02:
-            ob_finish(OB_END_NOT_ALLOWED, true);
+            // Seen after the contactors had just opened: the SME started after 15 min rest. Keep the contactors
+            // open and start again, up to OB_REST_MAX_MS. Status 02 also comes when the SOC is too low.
+            if (ob_rest_ms == 0) {
+              ob_rest_ms = now;
+            }
+            if (!ob_seen_balancing && now - ob_rest_ms < OB_REST_MAX_MS) {
+              ob_set_step(OB_REST);
+            } else {
+              ob_finish(OB_END_NOT_ALLOWED, true);
+            }
             break;
           case 0x03:
             if (ob_seen_balancing) {
@@ -762,6 +777,8 @@ String BmwI3Battery::online_balancing_text() {
     case OB_RUNNING:
       return ob_seen_balancing ? "balancing for " + ob_minutes(now - ob_balancing_ms)
                                : String("waiting for the SME to start");
+    case OB_REST:
+      return "waiting for the SME (rest after opening), " + ob_minutes(now - ob_rest_ms);
     case OB_STOP:
       return "stopping";
     default:

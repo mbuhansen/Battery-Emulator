@@ -269,6 +269,7 @@ class BmwI3Battery : public CanBattery {
     OB_OPENING,     // 0x10B open, wait for the SME to report open contactors
     OB_START,       // 31 01 AD 6B
     OB_RUNNING,     // 31 03 AD 6B every OB_POLL_MS
+    OB_REST,        // status 02 before balancing: the SME wants rest after opening, start again every OB_REST_RETRY_MS
     OB_STOP,        // 31 02 AD 6B
     OB_DONE,
     OB_FAILED
@@ -288,7 +289,9 @@ class BmwI3Battery : public CanBattery {
   static constexpr unsigned long OB_POLL_MS = 10000;
   static constexpr unsigned long OB_NOT_NEEDED_MS = 30000;
   static constexpr uint8_t OB_MAX_MISSED_ANSWERS = 3;
-  volatile bool ob_start_requested = false;  // set by the buttons, taken by transmit_can()
+  static constexpr unsigned long OB_REST_RETRY_MS = 60000;
+  static constexpr unsigned long OB_REST_MAX_MS = 20 * 60000UL;  // the SME started after 15 min rest
+  volatile bool ob_start_requested = false;                      // set by the buttons, taken by transmit_can()
   volatile bool ob_stop_requested = false;
   volatile OnlineBalancingStep ob_step = OB_IDLE;
   volatile OnlineBalancingEnd ob_end = OB_END_NONE;
@@ -300,6 +303,7 @@ class BmwI3Battery : public CanBattery {
   unsigned long ob_balancing_ms = 0;  // when the SME first reported 01
   unsigned long ob_ended_ms = 0;
   unsigned long ob_poll_ms = 0;  // last status read
+  unsigned long ob_rest_ms = 0;  // first status 02, 0 = none yet
   bool ob_holds_contactors_open() { return ob_step >= OB_OPENING && ob_step <= OB_STOP; }
   void ob_set_step(OnlineBalancingStep step);
   void ob_finish(OnlineBalancingEnd end, bool stop_sme);
