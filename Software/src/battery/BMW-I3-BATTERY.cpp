@@ -778,7 +778,7 @@ String BmwI3Battery::online_balancing_text() {
     case OB_END_NOT_NEEDED:
       return "the SME saw nothing to balance";
     case OB_END_NOT_ALLOWED:
-      return "not allowed by the SME (status 02)" + balanced;
+      return "not allowed by the SME (contactors closed or SOC too low)" + balanced;
     case OB_END_NO_ANSWER:
       return "no answer from the SME" + balanced;
     case OB_END_OFFLINE:

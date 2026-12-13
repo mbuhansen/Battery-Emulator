@@ -73,7 +73,7 @@ class BmwI3Battery : public CanBattery {
 
   // Online balancing buttons: power to 0 W, contactors open, then the SME balances while it stays awake
   // (31 01 AD 6B, SYMMETRIERUNG) until it reports done or Stop is pressed. The routine status
-  // (31 03 AD 6B) is read every 10 s: 01 balancing, 02 not allowed (contactors closed), 03 not balancing.
+  // (31 03 AD 6B) is read every 10 s: 01 balancing, 02 not allowed (contactors closed or SOC too low), 03 not balancing.
   bool supports_online_balancing() { return true; }
   bool is_online_balancing_active() { return ob_step != OB_IDLE && ob_step < OB_DONE; }
   void start_online_balancing() { ob_start_requested = true; }
@@ -276,7 +276,7 @@ class BmwI3Battery : public CanBattery {
     OB_END_USER,         // Stop pressed
     OB_END_FINISHED,     // status 03 after it had been balancing
     OB_END_NOT_NEEDED,   // status 03 from the start: the SME sees nothing to balance
-    OB_END_NOT_ALLOWED,  // status 02
+    OB_END_NOT_ALLOWED,  // status 02: contactors closed or SOC too low
     OB_END_NO_ANSWER,
     OB_END_OFFLINE,   // offline balancing was started meanwhile
     OB_END_BUSY,      // offline balancing or SOC calibration was running
