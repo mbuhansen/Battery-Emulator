@@ -84,6 +84,12 @@ class BmwI3Battery : public CanBattery {
   bool online_balancing_changing() { return (ob_step >= OB_STOP_POWER && ob_step <= OB_START) || ob_step == OB_STOP; }
   // Progress or outcome of the last online balancing, empty when there was none since startup
   String online_balancing_text();
+  // The bleeding cell reads low and its neighbour high while the SME balances, so the cell voltages and min/max
+  // keep their values from before the start, until OB_SETTLE_MS after the end
+  bool cell_readings_frozen() {
+    return (ob_step >= OB_START && ob_step <= OB_RUNNING) || ob_step == OB_STOP ||
+           (ob_step >= OB_DONE && ob_seen_balancing && millis() - ob_ended_ms < OB_SETTLE_MS);
+  }
 #endif  // SMALL_FLASH_DEVICE
 
   // SOC% raw battery value. Might not always reach 100%
@@ -148,6 +154,13 @@ class BmwI3Battery : public CanBattery {
     bool asked;  // a request has been sent
   };
   const SymDidRead& sym_read(uint8_t index) const { return sym_reads[index]; }
+  bool cell_reads_ignored() {
+#ifndef SMALL_FLASH_DEVICE
+    return cell_readings_frozen();
+#else
+    return false;
+#endif
+  }
   uint16_t cell_delta_mV() {
     return datalayer_battery->status.cell_max_voltage_mV - datalayer_battery->status.cell_min_voltage_mV;
   }
@@ -290,6 +303,7 @@ class BmwI3Battery : public CanBattery {
   static constexpr unsigned long OB_NOT_NEEDED_MS = 30000;
   static constexpr uint8_t OB_MAX_MISSED_ANSWERS = 3;
   static constexpr unsigned long OB_REST_RETRY_MS = 60000;
+  static constexpr unsigned long OB_SETTLE_MS = 120000;          // cell readings stay frozen after the end
   static constexpr unsigned long OB_REST_MAX_MS = 20 * 60000UL;  // the SME started after 15 min rest
   volatile bool ob_start_requested = false;                      // set by the buttons, taken by transmit_can()
   volatile bool ob_stop_requested = false;

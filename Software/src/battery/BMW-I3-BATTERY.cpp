@@ -1475,7 +1475,7 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
         if (rx_frame.DLC == 6) {
           transmit_can_frame(&BMW_6F4_CELL_CONTINUE);  // tell battery to send the cellvoltage
         }
-        if (rx_frame.DLC == 8) {  // We have the full value, map it
+        if (rx_frame.DLC == 8 && !cell_reads_ignored()) {  // We have the full value, map it
           datalayer_battery->status.cell_voltages_mV[current_cell_polled - 1] =
               (rx_frame.data.u8[6] << 8 | rx_frame.data.u8[7]);
         }
@@ -1498,7 +1498,7 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
         switch (cmdState) {
           case CELL_VOLTAGE_MINMAX:
           case CELL_VOLTAGE_MINMAX2:
-            if (next_data >= 4) {
+            if (next_data >= 4 && !cell_reads_ignored()) {
               cellvoltage_temp_mV = (message_data[0] << 8 | message_data[1]);
               if (cellvoltage_temp_mV < 4500) {  // Prevents garbage data from being read on bootup
                 datalayer_battery->status.cell_min_voltage_mV = cellvoltage_temp_mV;
