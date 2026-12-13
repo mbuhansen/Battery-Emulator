@@ -521,8 +521,9 @@ const char* BmwI3Battery::queue_uds_request(const uint8_t* data, uint8_t len) {
     case 0x19:  // Read DTC information
       allowed = len >= 2;
       break;
-    case 0x31:  // Routine control, only 03 = request routine results
-      allowed = len >= 4 && data[1] == 0x03;
+    case 0x31:  // Routine control: 03 = request routine results; test build: start/stop AD6B SYMMETRIERUNG
+      allowed = (len >= 4 && data[1] == 0x03) ||
+                (len == 4 && (data[1] == 0x01 || data[1] == 0x02) && data[2] == 0xAD && data[3] == 0x6B);
       break;
     case 0x10:  // Diagnostic session control
       allowed = len == 2 && (data[1] == 0x01 || data[1] == 0x03);
@@ -542,7 +543,7 @@ const char* BmwI3Battery::queue_uds_request(const uint8_t* data, uint8_t len) {
       break;
   }
   if (!allowed) {
-    return "Only reading is allowed: 22, 19, 31 03, 10 01, 10 03 and 3E 00 (plus 2E DD 78 01)";
+    return "Only reading is allowed: 22, 19, 31 03, 10 01, 10 03 and 3E 00 (plus 2E DD 78 01, 31 01/02 AD 6B)";
   }
   if (uds_state.load() == UDS_WAITING) {
     return "Busy with the previous request";
