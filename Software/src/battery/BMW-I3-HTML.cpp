@@ -216,6 +216,25 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
         content += "<script>setTimeout(function(){location.reload();},5000);</script>";
       }
     }
+    // Test build: battery heating
+    content +=
+        "<h4>Heating power (0x2FF): " + String(batt.heating_power_W()) + " W, raw " + batt.frame_2ff_text() + "</h4>";
+    content += "<h4>CAN test overrides: " + batt.test_overrides_text() + "</h4>";
+    // Test build: UDS console, any allowed request to the SME, the answer polled until it is in
+    content +=
+        "<h4>UDS request (hex) or SET: <input id='udsIn' value='22 DF 75' size='20'> "
+        "<button onclick='udsSend()'>Send</button></h4>"
+        "<p style='color:#bbb;'>22, 19, 31 03, 10 01/03, 3E 00, 31 01/02 AD6A, 31 01 AD73, 31 01/02 F500 [args], "
+        "31 01/02 AD6B, 2E DD7801. SET 433 1 09 0C, SET 3EC 1 20 F0, SET 3E9 2 02 0F, SET 37B 0 04 0C, SET RESET</p>"
+        "<pre id='udsOut' style='white-space:pre-wrap;'></pre>"
+        "<script>function udsSend(){var b=new URLSearchParams(location.search).get('battery')||'1',"
+        "v=document.getElementById('udsIn').value,o=document.getElementById('udsOut'),n=0;"
+        "function p(){fetch('/udsResponse?battery='+b).then(function(r){return r.text()}).then(function(t){"
+        "o.textContent=t;if(/^(Queued|Waiting)/.test(t)&&++n<20)setTimeout(p,700)})}"
+        "o.textContent='Sending...';"
+        "fetch('/udsRequest?battery='+b+'&data='+encodeURIComponent(v),"
+        "{method:'PUT'}).then(function(r){return r.text().then(function(t){o.textContent=t;"
+        "if(r.ok&&!/^set/i.test(v.trim()))setTimeout(p,700)})})}</script>";
     // Balancing history from the SME, read after startup and after offline balancing
     for (uint8_t i = 0; i < BmwI3Battery::SYM_DID_COUNT; i++) {
       const BmwI3Battery::SymDidRead& r = batt.sym_read(i);

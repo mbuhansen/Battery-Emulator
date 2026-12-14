@@ -293,6 +293,26 @@ static uint32_t havrla_cell_discharge_limit_W(uint16_t limit_cell_mV, uint16_t v
 }
 #endif  // SMALL_FLASH_DEVICE
 
+static uint8_t calculateCRC(CAN_frame rx_frame, uint8_t length, uint8_t initial_value);
+
+// Test build: sends the frame with the console's overrides for its ID, if any
+void BmwI3Battery::transmit_with_overrides(const CAN_frame& frame, int crc_init) {
+  CAN_frame out = frame;
+  bool changed = false;
+  const uint8_t count = test_override_count;
+  for (uint8_t i = 0; i < count && i < TEST_OVERRIDE_MAX; i++) {
+    const TestOverride& o = test_overrides[i];
+    if (o.id == out.ID && o.byte < out.DLC) {
+      out.data.u8[o.byte] = (out.data.u8[o.byte] & ~o.mask) | (o.value & o.mask);
+      changed = true;
+    }
+  }
+  if (changed && crc_init >= 0) {
+    out.data.u8[0] = calculateCRC(out, out.DLC, (uint8_t)crc_init);
+  }
+  transmit_can_frame(&out);
+}
+
 static uint8_t calculateCRC(CAN_frame rx_frame, uint8_t length, uint8_t initial_value) {
   uint8_t crc = initial_value;
   for (uint8_t j = 1; j < length; j++) {  //start at 1, since 0 is the CRC
@@ -791,6 +811,188 @@ bool BmwI3Battery::ob_filter_minmax(uint16_t& min_mV, uint16_t& max_mV) {
   ob_best_min_mV = 0;
   ob_best_max_mV = 0;
   return true;
+}
+
+// Test build: requests that read, plus the SME routines tried for battery heating, balancing and SOC calibration
+const char* BmwI3Battery::queue_uds_request(const uint8_t* data, uint8_t len) {
+  if (len == 0 || len > sizeof(uds_req)) {
+    return "A request is 1 to 6 bytes";
+  }
+  bool allowed = false;
+  switch (data[0]) {
+    case 0x22:  // Read data by identifier, one or more DIDs
+      allowed = len >= 3 && (len % 2) == 1;
+      break;
+    case 0x19:  // Read DTC information
+      allowed = len >= 2;
+      break;
+    case 0x31:  // Routine control
+      if (len >= 4 && data[1] == 0x03) {
+        allowed = true;  // request routine results
+      } else if (len >= 4 && (data[1] == 0x01 || data[1] == 0x02)) {
+        const uint16_t rid = (data[2] << 8) | data[3];
+        allowed = (len == 4 && (rid == 0xAD6A || rid == 0xAD6B)) ||  // HEIZUNG, SYMMETRIERUNG
+                  (len == 4 && rid == 0xAD73 && data[1] == 0x01) ||  // HEIZUNG_FUNKTION (diagnosis)
+                  rid == 0xF500;                                     // _HEIZUNG, up to 2 argument bytes
+      }
+      break;
+    case 0x10:  // Diagnostic session control
+      allowed = len == 2 && (data[1] == 0x01 || data[1] == 0x03);
+      break;
+    case 0x3E:  // Tester present
+      allowed = len == 2 && data[1] == 0x00;
+      break;
+    case 0x2E:  // only 2E DD 78 01 = SOC_REKALIBRIERUNG, SME requires open contactors
+      if (len == 4 && data[1] == 0xDD && data[2] == 0x78 && data[3] == 0x01) {
+        if (battery_status_disconnecting_switch != 0) {
+          return "SOC recalibration only with open contactors";
+        }
+        allowed = true;
+      }
+      break;
+    default:
+      break;
+  }
+  if (!allowed) {
+    return "Allowed: 22, 19, 31 03, 10 01/03, 3E 00, 31 01/02 AD6A/AD6B, 31 01 AD73, 31 01/02 F500 [args], 2E DD7801";
+  }
+  if (uds_state.load() == UDS_WAITING || uds_state.load() == UDS_QUEUED) {
+    return "Busy with the previous request";
+  }
+  memcpy(uds_req, data, len);
+  uds_req_len = len;
+  uds_state.store(UDS_QUEUED);
+  return nullptr;
+}
+
+String BmwI3Battery::uds_response_text() {
+  switch (uds_state.load()) {
+    case UDS_IDLE:
+      return "Nothing sent yet";
+    case UDS_QUEUED:
+      return "Queued, waiting for the battery to be polled";
+    case UDS_WAITING:
+      return "Waiting for the answer";
+    case UDS_NO_ANSWER:
+      return "No answer";
+    default:
+      break;
+  }
+  String text;
+  text.reserve(3 * UDS_RX_MAX + 80);
+  char hex[8];
+  const uint16_t kept = uds_answer_length < UDS_RX_MAX ? uds_answer_length : UDS_RX_MAX;
+  for (uint16_t i = 0; i < kept; i++) {
+    snprintf(hex, sizeof(hex), "%02X ", uds_answer[i]);
+    text += hex;
+  }
+  text += "(" + String(uds_answer_length) + " bytes)";
+  if (kept >= 3 && uds_answer[0] == 0x7F) {
+    switch (uds_answer[2]) {
+      case 0x12:
+        text += " Sub-function not supported";
+        break;
+      case 0x13:
+        text += " Wrong length";
+        break;
+      case 0x22:
+        text += " Conditions not correct";
+        break;
+      case 0x24:
+        text += " Request sequence error";
+        break;
+      case 0x31:
+        text += " Request out of range";
+        break;
+      case 0x33:
+        text += " Security access denied";
+        break;
+      case 0x7E:
+      case 0x7F:
+        text += " Not supported in this session";
+        break;
+      default:
+        text += " Negative response";
+        break;
+    }
+  }
+  return text;
+}
+
+// SET <id> <byte> <value> [mask]: id 433, 3EC, 3E9 or 37B, byte 0-7, value and mask in hex (mask FF when left out).
+// SET RESET removes all. BMW sends the frame with (byte & ~mask) | (value & mask), alive counter and CRC as usual.
+String BmwI3Battery::console_command(const String& command) {
+  char c[48];
+  uint8_t n_c = 0;
+  const char* in = command.c_str() + 3;  // after SET
+  while (*in == ' ') {
+    in++;
+  }
+  for (; *in && n_c < sizeof(c) - 1; in++) {
+    c[n_c++] = (*in >= 'a' && *in <= 'z') ? *in - 32 : *in;
+  }
+  while (n_c > 0 && c[n_c - 1] == ' ') {
+    n_c--;
+  }
+  c[n_c] = 0;
+  if (strcmp(c, "RESET") == 0) {
+    test_override_count = 0;
+    return "All overrides removed";
+  }
+  unsigned int id = 0, byte = 0, value = 0, mask = 0xFF;
+  const int n = sscanf(c, "%x %u %x %x", &id, &byte, &value, &mask);
+  if (n < 3) {
+    return "Use SET <id> <byte> <value hex> [mask hex], e.g. SET 433 1 09 0C, or SET RESET";
+  }
+  if (id != 0x433 && id != 0x3EC && id != 0x3E9 && id != 0x37B) {
+    return "Only 433, 3EC, 3E9 and 37B";
+  }
+  if (byte > 7 || value > 0xFF || mask > 0xFF || mask == 0) {
+    return "byte 0-7, value and mask 00-FF, mask not 00";
+  }
+  if ((id == 0x3EC && byte == 0) || ((id == 0x3EC) && byte == 1 && (mask & 0x0F))) {
+    return "0x3EC byte 0 is the CRC and byte 1 bits 0-3 the alive counter";
+  }
+  for (uint8_t i = 0; i < test_override_count; i++) {
+    if (test_overrides[i].id == id && test_overrides[i].byte == byte) {
+      test_overrides[i].value = value;
+      test_overrides[i].mask = mask;
+      return "Changed: " + test_overrides_text();
+    }
+  }
+  if (test_override_count >= TEST_OVERRIDE_MAX) {
+    return "Too many overrides, SET RESET first";
+  }
+  test_overrides[test_override_count] = {(uint16_t)id, (uint8_t)byte, (uint8_t)value, (uint8_t)mask};
+  test_override_count = test_override_count + 1;
+  return "Set: " + test_overrides_text();
+}
+
+String BmwI3Battery::test_overrides_text() {
+  if (test_override_count == 0) {
+    return "none";
+  }
+  String text;
+  char buf[40];
+  for (uint8_t i = 0; i < test_override_count; i++) {
+    snprintf(buf, sizeof(buf), "%s0x%03X byte %u = %02X mask %02X", i ? ", " : "", test_overrides[i].id,
+             test_overrides[i].byte, test_overrides[i].value, test_overrides[i].mask);
+    text += buf;
+  }
+  return text;
+}
+
+String BmwI3Battery::frame_2ff_text() {
+  if (frame_2ff_len == 0) {
+    return "not received";
+  }
+  String text;
+  char hex[4];
+  for (uint8_t i = 0; i < frame_2ff_len; i++) {
+    snprintf(hex, sizeof(hex), "%02X ", frame_2ff[i]);
+    text += hex;
+  }
+  return text;
 }
 
 static String ob_minutes(unsigned long ms) {
@@ -1412,6 +1614,10 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
       // Set to true unless balancing is going on and battery is supposed to go to sleep
       battery_awake = UserRequestBalancing != EXECUTING;
       battery_actual_value_power_heating = (rx_frame.data.u8[1] << 4 | rx_frame.data.u8[0] >> 4);
+#ifndef SMALL_FLASH_DEVICE
+      frame_2ff_len = rx_frame.DLC <= 8 ? rx_frame.DLC : 8;
+      memcpy(frame_2ff, rx_frame.data.u8, frame_2ff_len);
+#endif
       break;
     case 0x363:  //BMS [1s] Identification High-Voltage Battery
       battery_serial_number =
@@ -1502,8 +1708,12 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
           uds_job_answered = true;
           if (uds_job == JOB_SOC_CAL) {
             handle_soc_cal_answer();
-          } else {
+          } else if (uds_job == JOB_ONLINE_BALANCING) {
             handle_online_balancing_answer();
+          } else if (uds_state.load() == UDS_WAITING) {
+            uds_answer_length = uds_rx_length;
+            memcpy(uds_answer, uds_rx, uds_rx_length < UDS_RX_MAX ? uds_rx_length : UDS_RX_MAX);
+            uds_state.store(UDS_DONE);
           }
         }
         break;
@@ -1911,7 +2121,7 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
         BMW_3E9.data.u8[4] = (charge_pwr_raw >> 4) & 0xFF;             // Charging_Pwr high bits
       }
 
-      transmit_can_frame(&BMW_3E9);  // Load Status
+      transmit_with_overrides(BMW_3E9, -1);  // Load Status
       transmit_can_frame(&BMW_19B);
     }
     // Send 500ms CAN Message
@@ -1952,8 +2162,10 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
         if (!uds_job_answered) {
           if (uds_job == JOB_SOC_CAL) {
             soc_cal_fail(CAL_FAIL_NO_ANSWER);
-          } else {
+          } else if (uds_job == JOB_ONLINE_BALANCING) {
             online_balancing_no_answer();
+          } else {
+            uds_state.store(UDS_NO_ANSWER);
           }
         }
         cmdState = (CmdState)uds_job_resume_state;
@@ -1969,6 +2181,13 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
           if (ob_step == OB_RUNNING) {
             ob_poll_ms = currentMillis;
           }
+        } else if (uds_state.load() == UDS_QUEUED) {
+          uds_job = JOB_CONSOLE;
+          BMW_6F1_UDS.DLC = 2 + uds_req_len;
+          BMW_6F1_UDS.data.u8[1] = uds_req_len;
+          memcpy(&BMW_6F1_UDS.data.u8[2], uds_req, uds_req_len);
+          uds_state.store(UDS_WAITING);
+          job_request = &BMW_6F1_UDS;
         }
         if (job_request) {
           uds_job_resume_state = cmdState;
@@ -2145,10 +2364,10 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
       transmit_can_frame(&BMW_3FB);
       transmit_can_frame(&BMW_418);
       transmit_can_frame(&BMW_1D0);
-      transmit_can_frame(&BMW_3EC);
+      transmit_with_overrides(BMW_3EC, 0x53);
       transmit_can_frame(&BMW_192);
       transmit_can_frame(&BMW_13E);
-      transmit_can_frame(&BMW_433);
+      transmit_with_overrides(BMW_433, -1);
 
       BMW_433.data.u8[1] = 0x01;  // First 433 message byte1 we send is unique, once we sent initial value send this
 
@@ -2178,7 +2397,7 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
 
       transmit_can_frame(&BMW_3E5);  //Order comes from CAN logs
       transmit_can_frame(&BMW_3E4);
-      transmit_can_frame(&BMW_37B);
+      transmit_with_overrides(BMW_37B, -1);
 
       BMW_3E5.data.u8[0] = 0xFD;  // First 3E5 message byte0 we send is unique, once we sent initial value send this
     }

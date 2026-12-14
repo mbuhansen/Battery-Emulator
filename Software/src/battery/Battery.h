@@ -160,6 +160,12 @@ class Battery {
   virtual void start_soc_recalibration() {}
   virtual void start_online_balancing() {}
   virtual void stop_online_balancing() {}
+  // Test build: diagnostic (UDS) requests and CAN test overrides typed in on the advanced battery page.
+  // queue_uds_request() returns nullptr when the request was queued, else why it was refused.
+  virtual bool supports_uds_console() { return false; }
+  virtual const char* queue_uds_request(const uint8_t* data, uint8_t len) { return "Not supported"; }
+  virtual String uds_response_text() { return String(); }
+  virtual String console_command(const String& command) { return "Not supported"; }
   virtual void reset_SOH() {}
 #endif
   virtual void reset_BECM() {}

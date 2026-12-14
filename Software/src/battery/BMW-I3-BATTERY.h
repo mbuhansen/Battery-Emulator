@@ -2,6 +2,7 @@
 #define BMW_I3_BATTERY_H
 
 #include <Arduino.h>
+#include <atomic>
 #include "../datalayer/datalayer.h"
 #include "../devboard/hal/hal.h"
 #include "BMW-I3-HTML.h"
@@ -80,6 +81,14 @@ class BmwI3Battery : public CanBattery {
   bool is_online_balancing_active() { return ob_step != OB_IDLE && ob_step < OB_DONE; }
   void start_online_balancing() { ob_start_requested = true; }
   void stop_online_balancing() { ob_stop_requested = true; }
+  // Test build: UDS console and CAN test overrides (SET), to find what makes the SME heat the battery
+  bool supports_uds_console() { return true; }
+  const char* queue_uds_request(const uint8_t* data, uint8_t len);
+  String uds_response_text();
+  String console_command(const String& command);
+  String test_overrides_text();
+  uint16_t heating_power_W() { return battery_actual_value_power_heating; }
+  String frame_2ff_text();
   // Starting or stopping: the panel reloads itself meanwhile
   bool online_balancing_changing() { return (ob_step >= OB_STOP_POWER && ob_step <= OB_START) || ob_step == OB_STOP; }
   // Progress or outcome of the last online balancing, empty when there was none since startup
@@ -346,10 +355,20 @@ class BmwI3Battery : public CanBattery {
   const CAN_frame* online_balancing_request(unsigned long currentMillis);
 
   // SOC calibration and online balancing share one UDS slot in the 640 ms polling
-  enum UdsJob : uint8_t { JOB_SOC_CAL, JOB_ONLINE_BALANCING };
+  enum UdsJob : uint8_t { JOB_SOC_CAL, JOB_ONLINE_BALANCING, JOB_CONSOLE };
   UdsJob uds_job = JOB_SOC_CAL;      // whose request the current UDS_JOB slot carries
   bool uds_job_answered = false;     // the SME answered the request of the current UDS_JOB slot
   uint8_t uds_job_resume_state = 0;  // CmdState where polling goes on after the UDS_JOB slot
+  // Test build: UDS console, one request from the web page in the UDS_JOB slot
+  enum UdsConsoleState : uint8_t { UDS_IDLE, UDS_QUEUED, UDS_WAITING, UDS_DONE, UDS_NO_ANSWER };
+  std::atomic<uint8_t> uds_state{UDS_IDLE};
+  uint8_t uds_req[6];
+  uint8_t uds_req_len = 0;
+  uint8_t uds_answer[UDS_RX_MAX];
+  uint16_t uds_answer_length = 0;
+  CAN_frame BMW_6F1_UDS = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x6F1, .data = {0x07}};
+  uint8_t frame_2ff[8];
+  uint8_t frame_2ff_len = 0;
   // SOC calibration or online balancing keeps the contactors open on purpose
   bool contactors_held_open() { return soc_cal_holds_contactors_open() || ob_holds_contactors_open(); }
 
@@ -464,6 +483,19 @@ class BmwI3Battery : public CanBattery {
   };
 
   CmdState cmdState = SOC;
+
+  // Test build: bytes of 0x433, 0x3EC, 0x3E9 and 0x37B set from the console (SET), applied to a copy when sent
+  struct TestOverride {
+    uint16_t id;
+    uint8_t byte;
+    uint8_t value;
+    uint8_t mask;
+  };
+  static constexpr uint8_t TEST_OVERRIDE_MAX = 8;
+  TestOverride test_overrides[TEST_OVERRIDE_MAX];
+  volatile uint8_t test_override_count = 0;
+  // crc_init >= 0: byte 0 is the CRC, computed again after the overrides
+  void transmit_with_overrides(const CAN_frame& frame, int crc_init);
 
   /* CAN messages from PT-CAN2 not needed to operate the battery
      0AA 105 13D 0BB 0AD 0A5 150 100 1A1 10E 153 197 429 1AA 12F 59A 2E3 2BE 211 2b3 3FD 2E8 2B7 29D 29C 29B 2C0 330
