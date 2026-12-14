@@ -755,6 +755,44 @@ void BmwI3Battery::online_balancing_no_answer() {
   }
 }
 
+// Takes a min/max reading while the cell readings are frozen only when its delta is at most OB_MINMAX_MARGIN_MV above
+// the one in use, which happens in the CSC pauses. Without one for OB_MINMAX_FALLBACK_MS, the reading with the
+// smallest delta in that time is taken, so a delta that really grows still comes through.
+bool BmwI3Battery::ob_filter_minmax(uint16_t& min_mV, uint16_t& max_mV) {
+  if (!cell_readings_frozen()) {
+    ob_minmax_filtering = false;
+    return true;
+  }
+  if (min_mV == 0 || max_mV < min_mV || max_mV >= 4500) {
+    return false;
+  }
+  const unsigned long now = millis();
+  if (!ob_minmax_filtering) {
+    ob_minmax_filtering = true;
+    ob_minmax_ms = now;
+    ob_best_min_mV = 0;
+    ob_best_max_mV = 0;
+  }
+  const uint16_t in_use_min = datalayer_battery->status.cell_min_voltage_mV;
+  const uint16_t in_use_max = datalayer_battery->status.cell_max_voltage_mV;
+  const uint16_t delta = max_mV - min_mV;
+  if (in_use_max < in_use_min || delta > in_use_max - in_use_min + OB_MINMAX_MARGIN_MV) {
+    if (ob_best_max_mV == 0 || delta < ob_best_max_mV - ob_best_min_mV) {
+      ob_best_min_mV = min_mV;
+      ob_best_max_mV = max_mV;
+    }
+    if (now - ob_minmax_ms < OB_MINMAX_FALLBACK_MS) {
+      return false;
+    }
+    min_mV = ob_best_min_mV;
+    max_mV = ob_best_max_mV;
+  }
+  ob_minmax_ms = now;
+  ob_best_min_mV = 0;
+  ob_best_max_mV = 0;
+  return true;
+}
+
 static String ob_minutes(unsigned long ms) {
   const unsigned long minutes = ms / 60000;
   if (minutes < 60) {
@@ -1497,19 +1535,17 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
 
         switch (cmdState) {
           case CELL_VOLTAGE_MINMAX:
-          case CELL_VOLTAGE_MINMAX2:
-            if (next_data >= 4 && !cell_reads_ignored()) {
-              cellvoltage_temp_mV = (message_data[0] << 8 | message_data[1]);
-              if (cellvoltage_temp_mV < 4500) {  // Prevents garbage data from being read on bootup
-                datalayer_battery->status.cell_min_voltage_mV = cellvoltage_temp_mV;
+          case CELL_VOLTAGE_MINMAX2: {
+            uint16_t answer_min = (message_data[0] << 8 | message_data[1]);
+            uint16_t answer_max = (message_data[2] << 8 | message_data[3]);
+            if (next_data >= 4 && minmax_reading_taken(answer_min, answer_max)) {
+              if (answer_min < 4500) {  // Prevents garbage data from being read on bootup
+                datalayer_battery->status.cell_min_voltage_mV = answer_min;
               }
-              cellvoltage_temp_mV = (message_data[2] << 8 | message_data[3]);
-              if (cellvoltage_temp_mV < 4500) {  // Prevents garbage data from being read on bootup
-                datalayer_battery->status.cell_max_voltage_mV = cellvoltage_temp_mV;
+              if (answer_max < 4500) {  // Prevents garbage data from being read on bootup
+                datalayer_battery->status.cell_max_voltage_mV = answer_max;
               }
 #ifndef SMALL_FLASH_DEVICE
-              const uint16_t answer_min = (message_data[0] << 8 | message_data[1]);
-              const uint16_t answer_max = (message_data[2] << 8 | message_data[3]);
               if (balancing_session == SESSION_ENDED && session_start_delta_mV >= 0 && session_end_delta_mV < 0 &&
                   answer_min > 0 && answer_max >= answer_min && answer_max < 4500) {
                 session_end_delta_mV = answer_max - answer_min;  // first fresh min/max after Stop Balancing
@@ -1517,6 +1553,7 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
 #endif
             }
             break;
+          }
           case SOH:
             if (next_data >= 4) {
               battery_soh = message_data[3];

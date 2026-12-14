@@ -199,8 +199,10 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
     content.reserve(3072);
     content += "</div><div class='battery-panel'><h3>Balancing</h3>";
     content += "<h4 style='margin-bottom:1.4em;'>Cell delta " +
-               String(batt.cell_readings_frozen() ? "(frozen during online balancing)" : "now") + ": " +
-               String(batt.cell_delta_mV()) + " mV</h4>";
+               (batt.cell_readings_frozen()
+                    ? "(read in the CSC pause " + String(batt.minmax_age_min()) + " min ago, cells frozen)"
+                    : String("now")) +
+               ": " + String(batt.cell_delta_mV()) + " mV</h4>";
     const String session = batt.balancing_session_text();
     if (session.length()) {
       content += "<h4>Last balancing session: " + session + "</h4>";

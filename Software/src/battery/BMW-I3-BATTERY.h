@@ -84,12 +84,14 @@ class BmwI3Battery : public CanBattery {
   bool online_balancing_changing() { return (ob_step >= OB_STOP_POWER && ob_step <= OB_START) || ob_step == OB_STOP; }
   // Progress or outcome of the last online balancing, empty when there was none since startup
   String online_balancing_text();
-  // The bleeding cell reads low and its neighbour high while the SME balances, so the cell voltages and min/max
-  // keep their values from before the start, until OB_SETTLE_MS after the end
+  // The bleeding cell reads low and its neighbour high while the SME balances, so the cell voltages keep their values
+  // from before the start, until OB_SETTLE_MS after the end. Min/max only take readings from the CSC pauses.
   bool cell_readings_frozen() {
     return (ob_step >= OB_START && ob_step <= OB_RUNNING) || ob_step == OB_STOP ||
            (ob_step >= OB_DONE && ob_seen_balancing && millis() - ob_ended_ms < OB_SETTLE_MS);
   }
+  // Minutes since min/max last took a reading while the cell readings are frozen
+  unsigned long minmax_age_min() { return (millis() - ob_minmax_ms) / 60000; }
 #endif  // SMALL_FLASH_DEVICE
 
   // SOC% raw battery value. Might not always reach 100%
@@ -159,6 +161,14 @@ class BmwI3Battery : public CanBattery {
     return cell_readings_frozen();
 #else
     return false;
+#endif
+  }
+  // false: keep the min/max in use. May replace the reading with an earlier one.
+  bool minmax_reading_taken(uint16_t& min_mV, uint16_t& max_mV) {
+#ifndef SMALL_FLASH_DEVICE
+    return ob_filter_minmax(min_mV, max_mV);
+#else
+    return true;
 #endif
   }
   uint16_t cell_delta_mV() {
@@ -318,6 +328,15 @@ class BmwI3Battery : public CanBattery {
   unsigned long ob_ended_ms = 0;
   unsigned long ob_poll_ms = 0;  // last status read
   unsigned long ob_rest_ms = 0;  // first status 02, 0 = none yet
+  // Min/max while the cell readings are frozen: the CSCs bleed 9 min and pause 1 min, and only the readings from the
+  // pause are right. A bleeding reading has a delta far above the real one (160 mV against 19 mV on a test pack).
+  static constexpr uint16_t OB_MINMAX_MARGIN_MV = 5;
+  static constexpr unsigned long OB_MINMAX_FALLBACK_MS = 12 * 60000UL;
+  bool ob_minmax_filtering = false;
+  unsigned long ob_minmax_ms = 0;  // last min/max taken
+  uint16_t ob_best_min_mV = 0;     // the reading with the smallest delta since then, 0 = none
+  uint16_t ob_best_max_mV = 0;
+  bool ob_filter_minmax(uint16_t& min_mV, uint16_t& max_mV);
   bool ob_holds_contactors_open() { return ob_step >= OB_OPENING && ob_step <= OB_STOP; }
   void ob_set_step(OnlineBalancingStep step);
   void ob_finish(OnlineBalancingEnd end, bool stop_sme);
