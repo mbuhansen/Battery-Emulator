@@ -6,10 +6,8 @@
 #include "../datalayer/datalayer_extended.h"
 #include "../devboard/utils/common_functions.h"  //For CRC table
 #include "../devboard/utils/events.h"
-#ifndef SMALL_FLASH_DEVICE
 #include "../devboard/utils/logging.h"  //For debug logging
 #include "BATTERIES.h"
-#endif  // SMALL_FLASH_DEVICE
 
 /* Do not change code below unless you are sure what you are doing */
 
@@ -295,6 +293,26 @@ static uint32_t havrla_cell_discharge_limit_W(uint16_t limit_cell_mV, uint16_t v
 }
 #endif  // SMALL_FLASH_DEVICE
 
+static uint8_t calculateCRC(CAN_frame rx_frame, uint8_t length, uint8_t initial_value);
+
+// Test build: sends the frame with the console's overrides for its ID, if any
+void BmwI3Battery::transmit_with_overrides(const CAN_frame& frame, int crc_init) {
+  CAN_frame out = frame;
+  bool changed = false;
+  const uint8_t count = test_override_count;
+  for (uint8_t i = 0; i < count && i < TEST_OVERRIDE_MAX; i++) {
+    const TestOverride& o = test_overrides[i];
+    if (o.id == out.ID && o.byte < out.DLC) {
+      out.data.u8[o.byte] = (out.data.u8[o.byte] & ~o.mask) | (o.value & o.mask);
+      changed = true;
+    }
+  }
+  if (changed && crc_init >= 0) {
+    out.data.u8[0] = calculateCRC(out, out.DLC, (uint8_t)crc_init);
+  }
+  transmit_can_frame(&out);
+}
+
 static uint8_t calculateCRC(CAN_frame rx_frame, uint8_t length, uint8_t initial_value) {
   uint8_t crc = initial_value;
   for (uint8_t j = 1; j < length; j++) {  //start at 1, since 0 is the CRC
@@ -311,10 +329,781 @@ uint8_t BmwI3Battery::increment_alive_counter(uint8_t counter) {
   return counter;
 }
 
+#ifndef SMALL_FLASH_DEVICE
+static uint32_t sme_be32(const uint8_t* d);
+#endif
+
 void BmwI3Battery::initiate_balancing() {
   UserRequestBalancing = REQUESTED;
   UserRequestBalancingMillis = millis();
+#ifndef SMALL_FLASH_DEVICE
+  const SymDidRead* r = last_balancings();
+  session_ref_valid = r != nullptr;
+  session_ref_sme_time = r ? sme_be32(&r->data[4]) : 0;
+  const uint16_t cell_min = datalayer_battery->status.cell_min_voltage_mV;
+  const uint16_t cell_max = datalayer_battery->status.cell_max_voltage_mV;
+  session_start_delta_mV = (cell_min > 0 && cell_max >= cell_min) ? (int16_t)(cell_max - cell_min) : -1;
+  session_end_delta_mV = -1;
+  balancing_session = SESSION_RUNNING;
+#endif
 }
+
+#ifndef SMALL_FLASH_DEVICE
+void BmwI3Battery::start_uds_request(const CAN_frame* request) {
+  uds_rx_active = false;
+  uds_rx_pending = false;
+  transmit_can_frame(request);
+}
+
+// Frames from 0x607 carry the tester address 0xF1 in byte 0, then a normal ISO-TP frame. Returns
+// true once a whole answer is in uds_rx, but not for 7F xx 78, which only says the answer is coming.
+bool BmwI3Battery::collect_uds_answer(const CAN_frame& rx_frame) {
+  const uint8_t* d = rx_frame.data.u8;
+  if (rx_frame.DLC < 3 || d[0] != 0xF1) {
+    return false;
+  }
+  uint8_t start;
+  switch (d[1] >> 4) {
+    case 0x0:  // Single frame
+      uds_rx_length = d[1] & 0x0F;
+      if (uds_rx_length == 0 || uds_rx_length > rx_frame.DLC - 2) {
+        return false;
+      }
+      uds_rx_received = 0;
+      uds_rx_active = false;
+      start = 2;
+      break;
+    case 0x1:  // First frame
+      uds_rx_length = ((d[1] & 0x0F) << 8) | d[2];
+      if (uds_rx_length < 7) {
+        return false;
+      }
+      uds_rx_received = 0;
+      uds_rx_active = true;
+      start = 3;
+      transmit_can_frame(&BMW_6F1_CONTINUE);  // flow control: send the rest
+      break;
+    case 0x2:  // Consecutive frame
+      if (!uds_rx_active) {
+        return false;
+      }
+      start = 2;
+      break;
+    default:
+      return false;
+  }
+  for (uint8_t i = start; i < rx_frame.DLC && uds_rx_received < uds_rx_length; i++) {
+    if (uds_rx_received < UDS_RX_MAX) {
+      uds_rx[uds_rx_received] = d[i];
+    }
+    uds_rx_received++;
+  }
+  if (uds_rx_received < uds_rx_length) {
+    return false;
+  }
+  uds_rx_active = false;
+  if (uds_rx_length >= 3 && uds_rx[0] == 0x7F && uds_rx[2] == 0x78) {
+    uds_rx_pending = true;
+    uds_pending_ms = millis();
+    return false;
+  }
+  uds_rx_pending = false;
+  return true;
+}
+
+// Answer to 19 02 09: 59 02 <availability mask>, then 3 bytes code and 1 byte status per DTC
+void BmwI3Battery::handle_dtc_answer() {
+  DATALAYER_BATTERY_DTC_TYPE& dtc = datalayer_battery->dtc;
+  dtc_answer_done = true;
+  const uint16_t kept = uds_rx_length < UDS_RX_MAX ? uds_rx_length : UDS_RX_MAX;
+  const bool valid = kept >= 3 && uds_rx[0] == 0x59 && uds_rx[1] == 0x02;
+  if (valid) {
+    crash_flag = false;
+    for (uint16_t offset = 3; offset + 3 < kept; offset += 4) {
+      const uint32_t code = ((uint32_t)uds_rx[offset] << 16) | ((uint32_t)uds_rx[offset + 1] << 8) | uds_rx[offset + 2];
+      if (code == DTC_SME_CRASH_FLAG && uds_rx[offset + 3] != 0) {
+        crash_flag = true;
+      }
+    }
+  }
+  if (!dtc_for_table) {
+    return;  // the crash flag check after startup leaves the DTC table alone
+  }
+  dtc.dtc_last_read_millis = millis();
+  if (!valid) {
+    dtc.dtc_read_failed = true;
+    return;
+  }
+  uint8_t count = 0;
+  for (uint16_t offset = 3; offset + 3 < kept && count < DATALAYER_BATTERY_DTC_TYPE::MAX_DTC_COUNT; offset += 4) {
+    const uint32_t code = ((uint32_t)uds_rx[offset] << 16) | ((uint32_t)uds_rx[offset + 1] << 8) | uds_rx[offset + 2];
+    const uint8_t status = uds_rx[offset + 3];
+    if (code == 0 && status == 0) {
+      continue;
+    }
+    dtc.dtc_codes[count] = code;
+    dtc.dtc_status[count] = status;
+    count++;
+  }
+  dtc.dtc_count = count;
+  const uint16_t reported = (uds_rx_length - 3) / 4;
+  dtc.dtc_reported_count = reported > count ? reported : count;
+  dtc.dtc_read_failed = false;
+}
+
+static uint32_t sme_be32(const uint8_t* d) {
+  return ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) | ((uint32_t)d[2] << 8) | d[3];
+}
+
+const BmwI3Battery::SymDidRead* BmwI3Battery::last_balancings() {
+  for (uint8_t i = 0; i < SYM_DID_COUNT; i++) {
+    const SymDidRead& r = sym_reads[i];
+    if (r.did == 0xDDC9) {
+      return (r.read_ms != 0 && r.nrc == 0 && r.stored >= 9) ? &r : nullptr;
+    }
+  }
+  return nullptr;
+}
+
+String BmwI3Battery::balancing_session_text() {
+  switch (balancing_session) {
+    case SESSION_NONE:
+      return String();
+    case SESSION_RUNNING:
+      return "running";
+    default:
+      break;
+  }
+  const SymDidRead* r = last_balancings();
+  if (!r || (long)(r->read_ms - session_end_ms) <= 0) {
+    return "checking...";  // 0xDDC9 not read again since Stop Balancing
+  }
+  if (!session_ref_valid) {
+    return "unknown, the balancing history was not read before Start";
+  }
+  if (sme_be32(&r->data[4]) == session_ref_sme_time) {
+    return "no balancing recorded";
+  }
+  const uint32_t seconds = sme_be32(&r->data[0]);
+  String text = "successful, balanced ";
+  if (seconds < 3600) {
+    text += String(seconds / 60) + " min";
+  } else {
+    text += String(seconds / 3600) + " h " + String((seconds % 3600) / 60) + " min";
+  }
+  if (session_start_delta_mV >= 0) {
+    if (session_end_delta_mV < 0) {
+      text += " / checking...";
+    } else {
+      const int16_t drop = session_start_delta_mV - session_end_delta_mV;
+      text += " / " + String(drop < 0 ? "+" : "") + String(drop < 0 ? -drop : drop) + " mV";
+    }
+  }
+  return text;
+}
+
+void BmwI3Battery::send_sym_request() {
+  sym_reads[sym_index].asked = true;
+  BMW_6F1_SYM.data.u8[3] = sym_reads[sym_index].did >> 8;
+  BMW_6F1_SYM.data.u8[4] = sym_reads[sym_index].did & 0xFF;
+  start_uds_request(&BMW_6F1_SYM);
+}
+
+// The answer to the 0x22 request of sym_reads[sym_index]
+void BmwI3Battery::handle_sym_response() {
+  SymDidRead& r = sym_reads[sym_index];
+  const uint16_t kept = uds_rx_length < UDS_RX_MAX ? uds_rx_length : UDS_RX_MAX;
+  if (kept >= 3 && uds_rx[0] == 0x7F) {
+    r.nrc = uds_rx[2];
+  } else if (kept >= 3 && uds_rx[0] == 0x62 && uds_rx[1] == (r.did >> 8) && uds_rx[2] == (r.did & 0xFF)) {
+    r.nrc = 0;
+    r.length = uds_rx_length - 3;
+    r.stored = (kept - 3) < SYM_DATA_MAX ? (kept - 3) : SYM_DATA_MAX;
+    memcpy(r.data, &uds_rx[3], r.stored);
+  } else {
+    return;
+  }
+  r.read_ms = millis();
+}
+
+void BmwI3Battery::soc_cal_set_step(SocCalStep step) {
+  soc_cal_step = step;
+  soc_cal_step_ms = millis();
+}
+
+void BmwI3Battery::soc_cal_fail(SocCalFailure failure) {
+  soc_cal_failure = failure;
+  soc_cal_set_step(CAL_FAILED);
+}
+
+// Timed steps of the SOC calibration. The UDS steps are sent from the 640 ms polling slot.
+void BmwI3Battery::run_soc_calibration(unsigned long currentMillis) {
+  if (soc_cal_requested) {
+    soc_cal_requested = false;
+    if (!soc_calibration_running()) {
+      soc_cal_failure = CAL_FAIL_NONE;
+      soc_cal_nrc = 0;
+      soc_cal_before = -1;
+      soc_cal_after = -1;
+      if (UserRequestBalancing != NONE || is_online_balancing_active()) {
+        soc_cal_fail(CAL_FAIL_BALANCING);
+      } else {
+        soc_cal_set_step(CAL_STOP_POWER);
+      }
+    }
+  }
+  const unsigned long elapsed = currentMillis - soc_cal_step_ms;
+  switch (soc_cal_step) {
+    case CAL_STOP_POWER:
+      if ((battery_current > -SOC_CAL_IDLE_CURRENT_DA && battery_current < SOC_CAL_IDLE_CURRENT_DA) ||
+          elapsed >= SOC_CAL_STOP_POWER_MAX_MS) {
+        soc_cal_set_step(CAL_OPENING);
+      }
+      break;
+    case CAL_OPENING:
+      if (battery_status_disconnecting_switch == 0) {
+        soc_cal_set_step(CAL_SETTLE);
+      } else if (elapsed >= SOC_CAL_OPEN_TIMEOUT_MS) {
+        soc_cal_fail(CAL_FAIL_NOT_OPEN);
+      }
+      break;
+    case CAL_SETTLE:
+      if (elapsed >= SOC_CAL_SETTLE_MS) {
+        soc_cal_set_step(CAL_READ_BEFORE);
+      }
+      break;
+    case CAL_WAIT:
+      if (elapsed >= SOC_CAL_WAIT_MS) {
+        soc_cal_set_step(CAL_READ_AFTER);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+// The answer to the SOC calibration request of the UDS_JOB slot: 62 DD C4 <SOC 0.01 %> <plausibility>, or 6E DD 78
+void BmwI3Battery::handle_soc_cal_answer() {
+  if (uds_rx_length >= 3 && uds_rx[0] == 0x7F) {
+    soc_cal_nrc = uds_rx[2];
+    soc_cal_fail(soc_cal_step == CAL_WRITE ? CAL_FAIL_REFUSED : CAL_FAIL_READ);
+    return;
+  }
+  switch (soc_cal_step) {
+    case CAL_READ_BEFORE:
+    case CAL_READ_AFTER:
+      if (uds_rx_length >= 5 && uds_rx[0] == 0x62 && uds_rx[1] == 0xDD && uds_rx[2] == 0xC4) {
+        const int32_t soc = ((int32_t)uds_rx[3] << 8) | uds_rx[4];
+        if (soc_cal_step == CAL_READ_BEFORE) {
+          soc_cal_before = soc;
+          soc_cal_set_step(CAL_WRITE);
+        } else {
+          soc_cal_after = soc;
+          soc_cal_set_step(CAL_DONE);
+        }
+      } else {
+        soc_cal_fail(CAL_FAIL_READ);
+      }
+      break;
+    case CAL_WRITE:
+      if (uds_rx_length >= 3 && uds_rx[0] == 0x6E && uds_rx[1] == 0xDD && uds_rx[2] == 0x78) {
+        soc_cal_set_step(CAL_WAIT);
+      } else {
+        soc_cal_fail(CAL_FAIL_REFUSED);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+void BmwI3Battery::ob_set_step(OnlineBalancingStep step) {
+  ob_step = step;
+  ob_step_ms = millis();
+}
+
+// Ends the online balancing. stop_sme sends 31 02 AD 6B first, once the SME has been asked to start.
+void BmwI3Battery::ob_finish(OnlineBalancingEnd end, bool stop_sme) {
+  ob_end = end;
+  ob_ended_ms = millis();
+  if (stop_sme) {
+    ob_set_step(OB_STOP);
+  } else {
+    ob_set_step(end >= OB_END_BUSY ? OB_FAILED : OB_DONE);
+  }
+}
+
+// Timed steps of the online balancing. The UDS requests are sent from the 640 ms polling slot.
+void BmwI3Battery::run_online_balancing(unsigned long currentMillis) {
+  if (ob_start_requested) {
+    ob_start_requested = false;
+    if (!is_online_balancing_active()) {
+      ob_end = OB_END_NONE;
+      ob_nrc = 0;
+      ob_missed_answers = 0;
+      ob_seen_balancing = false;
+      ob_rest_ms = 0;
+      if (UserRequestBalancing != NONE || soc_calibration_running()) {
+        ob_finish(OB_END_BUSY, false);
+      } else {
+        ob_set_step(OB_STOP_POWER);
+      }
+    }
+  }
+  if (ob_stop_requested) {
+    ob_stop_requested = false;
+    if (ob_step == OB_STOP_POWER || ob_step == OB_OPENING) {
+      ob_finish(OB_END_USER, false);  // the SME was not asked yet
+    } else if (ob_step == OB_START || ob_step == OB_RUNNING || ob_step == OB_REST) {
+      ob_finish(OB_END_USER, true);
+    }
+  }
+  if (is_online_balancing_active() && UserRequestBalancing != NONE) {
+    ob_finish(OB_END_OFFLINE, false);  // offline balancing takes over and lets the battery sleep
+    return;
+  }
+  const unsigned long elapsed = currentMillis - ob_step_ms;
+  switch (ob_step) {
+    case OB_STOP_POWER:
+      if ((battery_current > -SOC_CAL_IDLE_CURRENT_DA && battery_current < SOC_CAL_IDLE_CURRENT_DA) ||
+          elapsed >= SOC_CAL_STOP_POWER_MAX_MS) {
+        ob_set_step(OB_OPENING);
+      }
+      break;
+    case OB_OPENING:
+      if (battery_status_disconnecting_switch == 0) {
+        ob_set_step(OB_START);
+      } else if (elapsed >= SOC_CAL_OPEN_TIMEOUT_MS) {
+        ob_finish(OB_END_NOT_OPEN, false);
+      }
+      break;
+    case OB_REST:
+      if (elapsed >= OB_REST_RETRY_MS) {
+        ob_set_step(OB_START);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+// The request the online balancing wants to send now, if any
+const CAN_frame* BmwI3Battery::online_balancing_request(unsigned long currentMillis) {
+  switch (ob_step) {
+    case OB_START:
+      return &BMW_6F1_BAL_START;
+    case OB_RUNNING:
+      return (currentMillis - ob_poll_ms >= OB_POLL_MS) ? &BMW_6F1_BAL_STATUS : nullptr;
+    case OB_STOP:
+      return &BMW_6F1_BAL_STOP;
+    default:
+      return nullptr;
+  }
+}
+
+// The answer to the request of the UDS_JOB slot: 71 01 AD 6B, 71 03 AD 6B <status> or 71 02 AD 6B
+void BmwI3Battery::handle_online_balancing_answer() {
+  const unsigned long now = millis();
+  switch (ob_step) {
+    case OB_START:
+      if (uds_rx_length >= 4 && uds_rx[0] == 0x71 && uds_rx[1] == 0x01 && uds_rx[2] == 0xAD && uds_rx[3] == 0x6B) {
+        ob_started_ms = now;
+        ob_poll_ms = now;
+        ob_set_step(OB_RUNNING);
+      } else {
+        ob_nrc = (uds_rx_length >= 3 && uds_rx[0] == 0x7F) ? uds_rx[2] : 0;
+        ob_finish(OB_END_REFUSED, false);
+      }
+      break;
+    case OB_RUNNING:
+      if (uds_rx_length >= 5 && uds_rx[0] == 0x71 && uds_rx[1] == 0x03 && uds_rx[2] == 0xAD && uds_rx[3] == 0x6B) {
+        ob_missed_answers = 0;
+        switch (uds_rx[4]) {
+          case 0x01:
+            if (!ob_seen_balancing) {
+              ob_seen_balancing = true;
+              ob_balancing_ms = now;
+            }
+            break;
+          case 0x02:
+            // Seen after the contactors had just opened: the SME started after 15 min rest. Keep the contactors
+            // open and start again, up to OB_REST_MAX_MS. Status 02 also comes when the SOC is too low.
+            if (ob_rest_ms == 0) {
+              ob_rest_ms = now;
+            }
+            if (!ob_seen_balancing && now - ob_rest_ms < OB_REST_MAX_MS) {
+              ob_set_step(OB_REST);
+            } else {
+              ob_finish(OB_END_NOT_ALLOWED, true);
+            }
+            break;
+          case 0x03:
+            if (ob_seen_balancing) {
+              ob_finish(OB_END_FINISHED, true);
+            } else if (now - ob_started_ms >= OB_NOT_NEEDED_MS) {
+              ob_finish(OB_END_NOT_NEEDED, true);
+            }
+            break;
+          default:
+            break;
+        }
+      }
+      break;
+    case OB_STOP:
+      ob_set_step(OB_DONE);  // whatever the SME answered, the contactors are let go
+      break;
+    default:
+      break;
+  }
+}
+
+void BmwI3Battery::online_balancing_no_answer() {
+  switch (ob_step) {
+    case OB_START:
+      ob_finish(OB_END_NO_ANSWER, false);
+      break;
+    case OB_RUNNING:
+      if (++ob_missed_answers >= OB_MAX_MISSED_ANSWERS) {
+        ob_finish(OB_END_NO_ANSWER, true);
+      }
+      break;
+    case OB_STOP:
+      ob_set_step(OB_DONE);
+      break;
+    default:
+      break;
+  }
+}
+
+// Takes a min/max reading while the cell readings are frozen only when its delta is at most OB_MINMAX_MARGIN_MV above
+// the one in use, which happens in the CSC pauses. Without one for OB_MINMAX_FALLBACK_MS, the reading with the
+// smallest delta in that time is taken, so a delta that really grows still comes through.
+bool BmwI3Battery::ob_filter_minmax(uint16_t& min_mV, uint16_t& max_mV) {
+  if (!cell_readings_frozen()) {
+    ob_minmax_filtering = false;
+    return true;
+  }
+  if (min_mV == 0 || max_mV < min_mV || max_mV >= 4500) {
+    return false;
+  }
+  const unsigned long now = millis();
+  if (!ob_minmax_filtering) {
+    ob_minmax_filtering = true;
+    ob_minmax_ms = now;
+    ob_best_min_mV = 0;
+    ob_best_max_mV = 0;
+  }
+  const uint16_t in_use_min = datalayer_battery->status.cell_min_voltage_mV;
+  const uint16_t in_use_max = datalayer_battery->status.cell_max_voltage_mV;
+  const uint16_t delta = max_mV - min_mV;
+  if (in_use_max < in_use_min || delta > in_use_max - in_use_min + OB_MINMAX_MARGIN_MV) {
+    if (ob_best_max_mV == 0 || delta < ob_best_max_mV - ob_best_min_mV) {
+      ob_best_min_mV = min_mV;
+      ob_best_max_mV = max_mV;
+    }
+    if (now - ob_minmax_ms < OB_MINMAX_FALLBACK_MS) {
+      return false;
+    }
+    min_mV = ob_best_min_mV;
+    max_mV = ob_best_max_mV;
+  }
+  ob_minmax_ms = now;
+  ob_best_min_mV = 0;
+  ob_best_max_mV = 0;
+  return true;
+}
+
+// Test build: requests that read, plus the SME routines tried for battery heating, balancing and SOC calibration
+const char* BmwI3Battery::queue_uds_request(const uint8_t* data, uint8_t len) {
+  if (len == 0 || len > sizeof(uds_req)) {
+    return "A request is 1 to 6 bytes";
+  }
+  bool allowed = false;
+  switch (data[0]) {
+    case 0x22:  // Read data by identifier, one or more DIDs
+      allowed = len >= 3 && (len % 2) == 1;
+      break;
+    case 0x19:  // Read DTC information
+      allowed = len >= 2;
+      break;
+    case 0x31:  // Routine control
+      if (len >= 4 && data[1] == 0x03) {
+        allowed = true;  // request routine results
+      } else if (len >= 4 && (data[1] == 0x01 || data[1] == 0x02)) {
+        const uint16_t rid = (data[2] << 8) | data[3];
+        allowed = (len == 4 && (rid == 0xAD6A || rid == 0xAD6B)) ||  // HEIZUNG, SYMMETRIERUNG
+                  (len == 4 && rid == 0xAD73 && data[1] == 0x01) ||  // HEIZUNG_FUNKTION (diagnosis)
+                  rid == 0xF500;                                     // _HEIZUNG, up to 2 argument bytes
+      }
+      break;
+    case 0x10:  // Diagnostic session control
+      allowed = len == 2 && (data[1] == 0x01 || data[1] == 0x03);
+      break;
+    case 0x3E:  // Tester present
+      allowed = len == 2 && data[1] == 0x00;
+      break;
+    case 0x2E:  // only 2E DD 78 01 = SOC_REKALIBRIERUNG, SME requires open contactors
+      if (len == 4 && data[1] == 0xDD && data[2] == 0x78 && data[3] == 0x01) {
+        if (battery_status_disconnecting_switch != 0) {
+          return "SOC recalibration only with open contactors";
+        }
+        allowed = true;
+      }
+      break;
+    default:
+      break;
+  }
+  if (!allowed) {
+    return "Allowed: 22, 19, 31 03, 10 01/03, 3E 00, 31 01/02 AD6A/AD6B, 31 01 AD73, 31 01/02 F500 [args], 2E DD7801";
+  }
+  if (uds_state.load() == UDS_WAITING || uds_state.load() == UDS_QUEUED) {
+    return "Busy with the previous request";
+  }
+  memcpy(uds_req, data, len);
+  uds_req_len = len;
+  uds_state.store(UDS_QUEUED);
+  return nullptr;
+}
+
+String BmwI3Battery::uds_response_text() {
+  switch (uds_state.load()) {
+    case UDS_IDLE:
+      return "Nothing sent yet";
+    case UDS_QUEUED:
+      return "Queued, waiting for the battery to be polled";
+    case UDS_WAITING:
+      return "Waiting for the answer";
+    case UDS_NO_ANSWER:
+      return "No answer";
+    default:
+      break;
+  }
+  String text;
+  text.reserve(3 * UDS_RX_MAX + 80);
+  char hex[8];
+  const uint16_t kept = uds_answer_length < UDS_RX_MAX ? uds_answer_length : UDS_RX_MAX;
+  for (uint16_t i = 0; i < kept; i++) {
+    snprintf(hex, sizeof(hex), "%02X ", uds_answer[i]);
+    text += hex;
+  }
+  text += "(" + String(uds_answer_length) + " bytes)";
+  if (kept >= 3 && uds_answer[0] == 0x7F) {
+    switch (uds_answer[2]) {
+      case 0x12:
+        text += " Sub-function not supported";
+        break;
+      case 0x13:
+        text += " Wrong length";
+        break;
+      case 0x22:
+        text += " Conditions not correct";
+        break;
+      case 0x24:
+        text += " Request sequence error";
+        break;
+      case 0x31:
+        text += " Request out of range";
+        break;
+      case 0x33:
+        text += " Security access denied";
+        break;
+      case 0x7E:
+      case 0x7F:
+        text += " Not supported in this session";
+        break;
+      default:
+        text += " Negative response";
+        break;
+    }
+  }
+  return text;
+}
+
+// SET <id> <byte> <value> [mask]: id 433, 3EC, 3E9 or 37B, byte 0-7, value and mask in hex (mask FF when left out).
+// SET RESET removes all. BMW sends the frame with (byte & ~mask) | (value & mask), alive counter and CRC as usual.
+String BmwI3Battery::console_command(const String& command) {
+  char c[48];
+  uint8_t n_c = 0;
+  const char* in = command.c_str() + 3;  // after SET
+  while (*in == ' ') {
+    in++;
+  }
+  for (; *in && n_c < sizeof(c) - 1; in++) {
+    c[n_c++] = (*in >= 'a' && *in <= 'z') ? *in - 32 : *in;
+  }
+  while (n_c > 0 && c[n_c - 1] == ' ') {
+    n_c--;
+  }
+  c[n_c] = 0;
+  if (strcmp(c, "RESET") == 0) {
+    test_override_count = 0;
+    return "All overrides removed";
+  }
+  unsigned int id = 0, byte = 0, value = 0, mask = 0xFF;
+  const int n = sscanf(c, "%x %u %x %x", &id, &byte, &value, &mask);
+  if (n < 3) {
+    return "Use SET <id> <byte> <value hex> [mask hex], e.g. SET 433 1 09 0C, or SET RESET";
+  }
+  if (id != 0x433 && id != 0x3EC && id != 0x3E9 && id != 0x37B) {
+    return "Only 433, 3EC, 3E9 and 37B";
+  }
+  if (byte > 7 || value > 0xFF || mask > 0xFF || mask == 0) {
+    return "byte 0-7, value and mask 00-FF, mask not 00";
+  }
+  if ((id == 0x3EC && byte == 0) || ((id == 0x3EC) && byte == 1 && (mask & 0x0F))) {
+    return "0x3EC byte 0 is the CRC and byte 1 bits 0-3 the alive counter";
+  }
+  for (uint8_t i = 0; i < test_override_count; i++) {
+    if (test_overrides[i].id == id && test_overrides[i].byte == byte) {
+      test_overrides[i].value = value;
+      test_overrides[i].mask = mask;
+      return "Changed: " + test_overrides_text();
+    }
+  }
+  if (test_override_count >= TEST_OVERRIDE_MAX) {
+    return "Too many overrides, SET RESET first";
+  }
+  test_overrides[test_override_count] = {(uint16_t)id, (uint8_t)byte, (uint8_t)value, (uint8_t)mask};
+  test_override_count = test_override_count + 1;
+  return "Set: " + test_overrides_text();
+}
+
+String BmwI3Battery::test_overrides_text() {
+  if (test_override_count == 0) {
+    return "none";
+  }
+  String text;
+  char buf[40];
+  for (uint8_t i = 0; i < test_override_count; i++) {
+    snprintf(buf, sizeof(buf), "%s0x%03X byte %u = %02X mask %02X", i ? ", " : "", test_overrides[i].id,
+             test_overrides[i].byte, test_overrides[i].value, test_overrides[i].mask);
+    text += buf;
+  }
+  return text;
+}
+
+String BmwI3Battery::frame_2ff_text() {
+  if (frame_2ff_len == 0) {
+    return "not received";
+  }
+  String text;
+  char hex[4];
+  for (uint8_t i = 0; i < frame_2ff_len; i++) {
+    snprintf(hex, sizeof(hex), "%02X ", frame_2ff[i]);
+    text += hex;
+  }
+  return text;
+}
+
+static String ob_minutes(unsigned long ms) {
+  const unsigned long minutes = ms / 60000;
+  if (minutes < 60) {
+    return String(minutes) + " min";
+  }
+  return String(minutes / 60) + " h " + String(minutes % 60) + " min";
+}
+
+String BmwI3Battery::online_balancing_text() {
+  const unsigned long now = millis();
+  switch (ob_step) {
+    case OB_IDLE:
+      return String();
+    case OB_STOP_POWER:
+      return "starting: stopping power";
+    case OB_OPENING:
+      return "starting: opening contactors";
+    case OB_START:
+      return "starting: asking the SME";
+    case OB_RUNNING:
+      return ob_seen_balancing ? "balancing for " + ob_minutes(now - ob_balancing_ms)
+                               : String("waiting for the SME to start");
+    case OB_REST:
+      return "waiting for the SME (rest after opening), " + ob_minutes(now - ob_rest_ms);
+    case OB_STOP:
+      return "stopping";
+    default:
+      break;
+  }
+  const String balanced = ob_seen_balancing ? ", balanced " + ob_minutes(ob_ended_ms - ob_balancing_ms) : String();
+  switch (ob_end) {
+    case OB_END_USER:
+      return "stopped" + balanced;
+    case OB_END_FINISHED:
+      return "finished by the SME" + balanced;
+    case OB_END_NOT_NEEDED:
+      return "the SME saw nothing to balance";
+    case OB_END_NOT_ALLOWED:
+      return "not allowed by the SME (contactors closed or SOC too low)" + balanced;
+    case OB_END_NO_ANSWER:
+      return "no answer from the SME" + balanced;
+    case OB_END_OFFLINE:
+      return "ended, offline balancing started";
+    case OB_END_BUSY:
+      return "failed: balancing or SOC calibration is running";
+    case OB_END_NOT_OPEN:
+      return "failed: contactors did not open";
+    case OB_END_REFUSED:
+      return ob_nrc ? "failed: SME refused (7F 31 " + String(ob_nrc < 0x10 ? "0" : "") + String(ob_nrc, HEX) + ")"
+                    : String("failed: unexpected answer from the SME");
+    default:
+      return "ended";
+  }
+}
+
+static String soc_cal_percent(int32_t soc) {
+  if (soc < 0) {
+    return "?";
+  }
+  const int32_t hundredths = soc % 100;
+  return String(soc / 100) + (hundredths < 10 ? ".0" : ".") + String(hundredths) + " %";
+}
+
+static String soc_cal_hex(uint8_t value) {
+  return String(value < 0x10 ? "0" : "") + String(value, HEX);
+}
+
+String BmwI3Battery::soc_calibration_text() {
+  switch (soc_cal_step) {
+    case CAL_IDLE:
+      return String();
+    case CAL_STOP_POWER:
+      return "running: stopping power";
+    case CAL_OPENING:
+      return "running: opening contactors";
+    case CAL_SETTLE:
+      return "running: waiting for the rest voltage";
+    case CAL_READ_BEFORE:
+      return "running: reading SOC";
+    case CAL_WRITE:
+      return "running: sending recalibration, SOC before " + soc_cal_percent(soc_cal_before);
+    case CAL_WAIT:
+      return "running: SME recalibrating, SOC before " + soc_cal_percent(soc_cal_before);
+    case CAL_READ_AFTER:
+      return "running: reading new SOC";
+    case CAL_DONE:
+      return "done: " + soc_cal_percent(soc_cal_before) + " &rarr; " + soc_cal_percent(soc_cal_after);
+    default:
+      break;
+  }
+  switch (soc_cal_failure) {
+    case CAL_FAIL_BALANCING:
+      return "failed: balancing is active";
+    case CAL_FAIL_NOT_OPEN:
+      return "failed: contactors did not open";
+    case CAL_FAIL_REFUSED:
+      return soc_cal_nrc ? "failed: SME refused (7F 2E " + soc_cal_hex(soc_cal_nrc) + ")"
+                         : String("failed: unexpected answer from the SME");
+    case CAL_FAIL_NO_ANSWER:
+      return "failed: no answer from the SME";
+    case CAL_FAIL_READ:
+      return soc_cal_nrc ? "failed: SOC read refused (7F 22 " + soc_cal_hex(soc_cal_nrc) + ")"
+                         : String("failed: unexpected SOC answer");
+    default:
+      return "failed";
+  }
+}
+
+#endif  // SMALL_FLASH_DEVICE
 
 void BmwI3Battery::end_balancing() {
   UserRequestBalancing = NONE;
@@ -324,6 +1113,13 @@ void BmwI3Battery::end_balancing() {
   BMW_12F.data.u8[3] = BMW_12F_BYTE3_ACTIVE;  // Restore active state
   cmdState = SOC;
   battery_info_available = false;
+#ifndef SMALL_FLASH_DEVICE
+  sym_poll_due = true;  // read what the SME logged about the balancing it just did
+  if (balancing_session == SESSION_RUNNING) {
+    balancing_session = SESSION_ENDED;
+    session_end_ms = millis();
+  }
+#endif
   set_event(EVENT_BALANCING_END, 0, battery_index);
 }
 
@@ -612,20 +1408,28 @@ void BmwI3Battery::update_values() {  //This function maps all the values fetche
     datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
     datalayer.system.status.system_status = STANDBY;
     // During balancing sleep, report contactors as open so an old engaged state is not latched.
-    datalayer.system.status.contactors_engaged = 0;
-    if (!contactor_control_enabled) {
-      datalayer.system.status.dc_bus_live = false;
-    }
+    report_pack_contactor_state(PACK_CONTACTORS_OPEN, true);
   }
 
   // Map internal balancing state to datalayer balancing_status
   if (UserRequestBalancing == NONE) {
     datalayer_battery->status.balancing_status = BALANCING_STATUS_READY;
+    datalayer_battery->status.offline_balancing = false;
   } else {
     datalayer_battery->status.balancing_status = BALANCING_STATUS_ACTIVE;
+    datalayer_battery->status.offline_balancing = true;  // Inter-unit Controller/Node balancing is active.
   }
+#ifndef SMALL_FLASH_DEVICE
+  if (is_online_balancing_active()) {
+    // Online balancing opens the contactors too, so the Inter-unit Controller takes this pack out as well
+    datalayer_battery->status.offline_balancing = true;
+  }
+#endif  // SMALL_FLASH_DEVICE
 
   if (!battery_awake) {
+    if (datalayer_battery->status.offline_balancing) {
+      report_pack_contactor_state(PACK_CONTACTORS_OPEN, true);
+    }
     return;
   }
 
@@ -673,6 +1477,12 @@ void BmwI3Battery::update_values() {  //This function maps all the values fetche
 
     datalayer_battery->status.max_charge_power_W = 0;
   }
+#ifndef SMALL_FLASH_DEVICE
+  if (soc_calibration_running() || is_online_balancing_active()) {  // no current while the contactors are opened
+    datalayer_battery->status.max_discharge_power_W = 0;
+    datalayer_battery->status.max_charge_power_W = 0;
+  }
+#endif                                                                          // SMALL_FLASH_DEVICE
   datalayer_battery->status.temperature_min_dC = battery_temperature_min * 10;  // Add a decimal
 
   datalayer_battery->status.temperature_max_dC = battery_temperature_max * 10;  // Add a decimal
@@ -709,26 +1519,18 @@ void BmwI3Battery::update_values() {  //This function maps all the values fetche
     clear_event(EVENT_CONTACTOR_WELDED, battery_index);
   }
 
-  // Map BMW I3 DC switch status to system datalayer
+  // Report the BMW I3 DC switch status for this pack (pack 1 also sets the DC bus live).
   // battery_status_disconnecting_switch: 0=open, 1=precharge ongoing, 2=contactors engaged, 3=invalid
   switch (battery_status_disconnecting_switch) {
-    case 0:  // Contactors open
-      datalayer.system.status.contactors_engaged = 0;
-      break;
     case 1:  // Precharge ongoing
-      datalayer.system.status.contactors_engaged = 3;
+      report_pack_contactor_state(PACK_CONTACTORS_CLOSING, true);
       break;
     case 2:  // Contactors engaged
-      datalayer.system.status.contactors_engaged = 1;
+      report_pack_contactor_state(PACK_CONTACTORS_CLOSED, true);
       break;
-    default:  // Invalid signal - treat as open
-      datalayer.system.status.contactors_engaged = 0;
+    default:  // 0 = open, 3 = invalid signal - treat as open
+      report_pack_contactor_state(PACK_CONTACTORS_OPEN, true);
       break;
-  }
-  // I3 drives its own DC switch, so DC is live once its contactors report engaged.
-  // Guarded so the GPIO contactor state machine stays authoritative when enabled.
-  if (!contactor_control_enabled) {
-    datalayer.system.status.dc_bus_live = (datalayer.system.status.contactors_engaged == 1);
   }
 }
 
@@ -812,6 +1614,10 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
       // Set to true unless balancing is going on and battery is supposed to go to sleep
       battery_awake = UserRequestBalancing != EXECUTING;
       battery_actual_value_power_heating = (rx_frame.data.u8[1] << 4 | rx_frame.data.u8[0] >> 4);
+#ifndef SMALL_FLASH_DEVICE
+      frame_2ff_len = rx_frame.DLC <= 8 ? rx_frame.DLC : 8;
+      memcpy(frame_2ff, rx_frame.data.u8, frame_2ff_len);
+#endif
       break;
     case 0x363:  //BMS [1s] Identification High-Voltage Battery
       battery_serial_number =
@@ -847,6 +1653,19 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
       battery_status_service_disconnection_plug = (rx_frame.data.u8[0] & 0x0F);
       battery_status_measurement_isolation = (rx_frame.data.u8[0] & 0x0C) >> 2;
       battery_request_abort_charging = (rx_frame.data.u8[0] & 0x30) >> 4;
+      // Log the moment the battery reports charge-finished (RQ_ABRT_CHGNG becomes 1 = "Request to
+      // interrupt charging"). This is the signal that ends auto-/manual calibration and drives SOC to
+      // 100%. Only value 1 is a real request - 2 (cooling) and 3 (invalid) are ignored to avoid
+      // spurious stops on transient/invalid frames.
+      if (battery_request_abort_charging == 1 && previous_request_abort_charging != 1) {
+        logging.print("BMW i3: Battery reports charge-finished (abort charging = ");
+        logging.print(battery_request_abort_charging);
+        logging.print("). Reported SOC = ");
+        logging.print(battery_display_SOC *
+                      0.5);  // display SOC * 0.5 = display/reported SOC in percent (display SOC * 50 = 0.01% units)
+        logging.println(" %");
+      }
+      previous_request_abort_charging = battery_request_abort_charging;
       battery_prediction_duration_charging_minutes = (rx_frame.data.u8[3] << 8 | rx_frame.data.u8[2]);
       battery_prediction_time_end_of_charging_minutes = rx_frame.data.u8[4];
       battery_energy_content_maximum_Wh = (((rx_frame.data.u8[6] & 0x0F) << 8) | rx_frame.data.u8[5]) * 20;
@@ -871,11 +1690,40 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
       battery_ID2 = rx_frame.data.u8[0];
       break;
     case 0x607:  //BMS - responses to message requests on 0x615
+#ifndef SMALL_FLASH_DEVICE
+      if (cmdState == READ_DTC_WAIT) {
+        if (collect_uds_answer(rx_frame)) {
+          handle_dtc_answer();
+        }
+        break;
+      }
+      if (cmdState == SYM_INFO) {
+        if (collect_uds_answer(rx_frame)) {
+          handle_sym_response();
+        }
+        break;
+      }
+      if (cmdState == UDS_JOB) {
+        if (collect_uds_answer(rx_frame)) {
+          uds_job_answered = true;
+          if (uds_job == JOB_SOC_CAL) {
+            handle_soc_cal_answer();
+          } else if (uds_job == JOB_ONLINE_BALANCING) {
+            handle_online_balancing_answer();
+          } else if (uds_state.load() == UDS_WAITING) {
+            uds_answer_length = uds_rx_length;
+            memcpy(uds_answer, uds_rx, uds_rx_length < UDS_RX_MAX ? uds_rx_length : UDS_RX_MAX);
+            uds_state.store(UDS_DONE);
+          }
+        }
+        break;
+      }
+#endif
       if ((cmdState == CELL_VOLTAGE_CELLNO || cmdState == CELL_VOLTAGE_CELLNO_LAST) && (rx_frame.data.u8[0] == 0xF4)) {
         if (rx_frame.DLC == 6) {
           transmit_can_frame(&BMW_6F4_CELL_CONTINUE);  // tell battery to send the cellvoltage
         }
-        if (rx_frame.DLC == 8) {  // We have the full value, map it
+        if (rx_frame.DLC == 8 && !cell_reads_ignored()) {  // We have the full value, map it
           datalayer_battery->status.cell_voltages_mV[current_cell_polled - 1] =
               (rx_frame.data.u8[6] << 8 | rx_frame.data.u8[7]);
         }
@@ -897,18 +1745,25 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
 
         switch (cmdState) {
           case CELL_VOLTAGE_MINMAX:
-          case CELL_VOLTAGE_MINMAX2:
-            if (next_data >= 4) {
-              cellvoltage_temp_mV = (message_data[0] << 8 | message_data[1]);
-              if (cellvoltage_temp_mV < 4500) {  // Prevents garbage data from being read on bootup
-                datalayer_battery->status.cell_min_voltage_mV = cellvoltage_temp_mV;
+          case CELL_VOLTAGE_MINMAX2: {
+            uint16_t answer_min = (message_data[0] << 8 | message_data[1]);
+            uint16_t answer_max = (message_data[2] << 8 | message_data[3]);
+            if (next_data >= 4 && minmax_reading_taken(answer_min, answer_max)) {
+              if (answer_min < 4500) {  // Prevents garbage data from being read on bootup
+                datalayer_battery->status.cell_min_voltage_mV = answer_min;
               }
-              cellvoltage_temp_mV = (message_data[2] << 8 | message_data[3]);
-              if (cellvoltage_temp_mV < 4500) {  // Prevents garbage data from being read on bootup
-                datalayer_battery->status.cell_max_voltage_mV = cellvoltage_temp_mV;
+              if (answer_max < 4500) {  // Prevents garbage data from being read on bootup
+                datalayer_battery->status.cell_max_voltage_mV = answer_max;
               }
+#ifndef SMALL_FLASH_DEVICE
+              if (balancing_session == SESSION_ENDED && session_start_delta_mV >= 0 && session_end_delta_mV < 0 &&
+                  answer_min > 0 && answer_max >= answer_min && answer_max < 4500) {
+                session_end_delta_mV = answer_max - answer_min;  // first fresh min/max after Stop Balancing
+              }
+#endif
             }
             break;
+          }
           case SOH:
             if (next_data >= 4) {
               battery_soh = message_data[3];
@@ -947,8 +1802,12 @@ const char* BmwI3Battery::get_contactor_watchdog_string() {
 // pulse the wakeup pin low while sending an open command on CAN, then wakeup high and resume
 // the close command. This power-cycle resets the battery's precharge error latch.
 void BmwI3Battery::monitor_contactor_engagement(unsigned long currentMillis) {
-  // Contactors are intentionally open during balancing - disarm the watchdog.
-  if (UserRequestBalancing != NONE) {
+  // Contactors are intentionally open during balancing and SOC calibration - disarm the watchdog.
+  bool intentionally_open = UserRequestBalancing != NONE;
+#ifndef SMALL_FLASH_DEVICE
+  intentionally_open = intentionally_open || contactors_held_open();
+#endif
+  if (intentionally_open) {
     cw_state = CW_MONITOR;
     cw_close_request_start = 0;
     cw_recovery_attempts = 0;
@@ -1008,6 +1867,12 @@ void BmwI3Battery::monitor_contactor_engagement(unsigned long currentMillis) {
       } else if (currentMillis - cw_close_request_start >= CONTACTOR_ENGAGE_TIMEOUT_MS) {
         // Timed out waiting for engage - start the recovery pulse.
         set_event(EVENT_CONTACTOR_WATCHDOG_ACTIVE, cw_recovery_attempts, battery_index);
+        if (cw_recovery_attempts == 0) {
+          // The first close attempt did not engage: clear the battery DTCs before the second close, in case
+          // a stored fault keeps precharge blocked. Sent on the next 640 ms poll, during the recovery pulse.
+          UserRequestDTCreset = true;
+          logging.println("[BMW i3] Contactor watchdog: first attempt failed, clearing DTCs before retry");
+        }
         cw_recovery_attempts++;
         cw_state = CW_RECOVERY_OPEN_LOW;
         cw_recovery_phase_start = currentMillis;
@@ -1114,14 +1979,18 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
         BMW_10B.data.u8[1] = 0x00;  // Open contactors - balancing shutdown sequence
       } else if (contactor_recovery_force_open) {
         BMW_10B.data.u8[1] = 0x00;  // Open contactors - watchdog recovery pulse (precharge reset)
+#ifndef SMALL_FLASH_DEVICE
+      } else if (contactors_held_open()) {
+        BMW_10B.data.u8[1] = 0x00;  // Open contactors - SOC calibration or online balancing
+#endif
       } else if (datalayer.system.status.system_status == FAULT) {
         BMW_10B.data.u8[1] = 0x00;  // Keep contactors open - fault condition
       } else if (startup_counter_contactor < 160) {
         startup_counter_contactor++;
         BMW_10B.data.u8[1] = 0x00;  // Keep contactors open during startup
-      } else if (contactor_closing_allowed && !(*contactor_closing_allowed)) {
+      } else if (!own_join_gate(contactor_closing_allowed)) {
         BMW_10B.data.u8[1] = 0x00;  // Keep contactors open - master (primary battery) not ready
-      } else if (datalayer.system.status.inverter_allows_contactor_closing) {
+      } else if (pack_may_close_contactors()) {
         BMW_10B.data.u8[1] = 0x10;  // Close contactors
       } else {
         BMW_10B.data.u8[1] = 0x00;  // Keep contactors open
@@ -1243,22 +2112,16 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
         BMW_3E9.data.u8[4] = 0x00;
       } else {
         BMW_3E9.data.u8[2] = 0x21;  // Charge_active + PlugCharge (always in charging / calibration mode)
-        // Charging_Pwr = the battery's own measured charging power (active_power_W, positive = charging),
-        // a 12-bit field at 25 W/bit spread over byte3 bit4-7 (low nibble) + byte4 (high 8 bits).
+        // Charging_Pwr: a fixed 2000 W, so the battery always sees an active charging session with power,
+        // also while idle or discharging (the measured power would report 0 W then).
+        // 12-bit field at 25 W/bit spread over byte3 bit4-7 (low nibble) + byte4 (high 8 bits).
         // byte3 bit0-1 keeps Chg_Readiness=Ready (0x1).
-        int32_t charge_power_W = datalayer_battery ? datalayer_battery->status.active_power_W : 0;
-        if (charge_power_W < 0) {
-          charge_power_W = 0;  // Only report charging power; clamp discharge/idle to zero
-        }
-        uint16_t charge_pwr_raw = charge_power_W / 25;  // 25 W per bit
-        if (charge_pwr_raw > 0x0FFF) {
-          charge_pwr_raw = 0x0FFF;  // Saturate to the 12-bit field
-        }
-        BMW_3E9.data.u8[3] = 0x01 | ((charge_pwr_raw & 0x0F) << 4);  // Chg_Readiness=Ready + Charging_Pwr low nibble
-        BMW_3E9.data.u8[4] = (charge_pwr_raw >> 4) & 0xFF;           // Charging_Pwr high bits
+        const uint16_t charge_pwr_raw = CHARGING_PWR_REPORTED_W / 25;  // 25 W per bit
+        BMW_3E9.data.u8[3] = 0x01 | ((charge_pwr_raw & 0x0F) << 4);    // Chg_Readiness=Ready + Charging_Pwr low nibble
+        BMW_3E9.data.u8[4] = (charge_pwr_raw >> 4) & 0xFF;             // Charging_Pwr high bits
       }
 
-      transmit_can_frame(&BMW_3E9);  // Load Status
+      transmit_with_overrides(BMW_3E9, -1);  // Load Status
       transmit_can_frame(&BMW_19B);
     }
     // Send 500ms CAN Message
@@ -1284,6 +2147,56 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
         cmdState = CLEAR_DTC;
         UserRequestDTCreset = false;
       }
+#ifndef SMALL_FLASH_DEVICE
+      // A DTC read goes ahead of the normal polling, unless an SME answer is still coming
+      if (UserRequestDTCread && cmdState != OFF && cmdState != CLEAR_DTC && cmdState != READ_DTC_WAIT &&
+          cmdState != SYM_INFO && cmdState != UDS_JOB && !uds_answer_pending(currentMillis)) {
+        cmdState = READ_DTC;
+        UserRequestDTCread = false;
+      }
+      run_soc_calibration(currentMillis);
+      run_online_balancing(currentMillis);
+      // A SOC calibration or online balancing request takes one slot, or until its answer when the SME
+      // said it is coming, then polling goes on where it was
+      if (cmdState == UDS_JOB && !uds_answer_pending(currentMillis)) {
+        if (!uds_job_answered) {
+          if (uds_job == JOB_SOC_CAL) {
+            soc_cal_fail(CAL_FAIL_NO_ANSWER);
+          } else if (uds_job == JOB_ONLINE_BALANCING) {
+            online_balancing_no_answer();
+          } else {
+            uds_state.store(UDS_NO_ANSWER);
+          }
+        }
+        cmdState = (CmdState)uds_job_resume_state;
+      }
+      if (cmdState != OFF && cmdState != CLEAR_DTC && cmdState != READ_DTC_WAIT && cmdState != SYM_INFO &&
+          cmdState != UDS_JOB && !uds_answer_pending(currentMillis)) {
+        const CAN_frame* job_request = nullptr;
+        if (soc_cal_wants_uds()) {
+          uds_job = JOB_SOC_CAL;
+          job_request = soc_cal_step == CAL_WRITE ? &BMW_6F1_SOC_RECAL : &BMW_6F1_SOC_RAW;
+        } else if ((job_request = online_balancing_request(currentMillis)) != nullptr) {
+          uds_job = JOB_ONLINE_BALANCING;
+          if (ob_step == OB_RUNNING) {
+            ob_poll_ms = currentMillis;
+          }
+        } else if (uds_state.load() == UDS_QUEUED) {
+          uds_job = JOB_CONSOLE;
+          BMW_6F1_UDS.DLC = 2 + uds_req_len;
+          BMW_6F1_UDS.data.u8[1] = uds_req_len;
+          memcpy(&BMW_6F1_UDS.data.u8[2], uds_req, uds_req_len);
+          uds_state.store(UDS_WAITING);
+          job_request = &BMW_6F1_UDS;
+        }
+        if (job_request) {
+          uds_job_resume_state = cmdState;
+          uds_job_answered = false;
+          start_uds_request(job_request);
+          cmdState = UDS_JOB;
+        }
+      }
+#endif
 
       next_data = 0;
       switch (cmdState) {
@@ -1321,12 +2234,73 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
           }
           break;
         case CELL_VOLTAGE_CELLNO_LAST:
+#ifndef SMALL_FLASH_DEVICE
+          if (crash_check_due) {
+            crash_check_due = false;
+            dtc_for_table = false;
+            dtc_answer_done = false;
+            start_uds_request(&BMW_6F1_READ_DTC);
+            cmdState = READ_DTC_WAIT;
+            break;
+          }
+          if (sym_poll_due) {
+            sym_index = 0;
+            sym_round_ms = millis();
+            send_sym_request();
+            cmdState = SYM_INFO;
+            break;
+          }
+#endif
           transmit_can_frame(&BMW_6F1_SOC);
           cmdState = SOC;
+          break;
+        case READ_DTC_WAIT:
+#ifndef SMALL_FLASH_DEVICE
+          if (uds_answer_pending(currentMillis)) {
+            break;  // the SME is still working on it
+          }
+          if (cmdState == READ_DTC_WAIT && !dtc_answer_done && dtc_for_table) {
+            datalayer_battery->dtc.dtc_last_read_millis = currentMillis;
+            datalayer_battery->dtc.dtc_read_failed = true;
+          }
+#endif
+          transmit_can_frame(&BMW_6F1_SOC);
+          cmdState = SOC;
+          break;
+        case SYM_INFO:  // one balancing history read per 640 ms slot, then back to normal polling
+#ifndef SMALL_FLASH_DEVICE
+          if (uds_answer_pending(currentMillis)) {
+            break;  // the SME is still working on the last one
+          }
+          if (++sym_index < SYM_DID_COUNT) {
+            send_sym_request();
+            break;
+          }
+          sym_poll_due = false;
+          for (uint8_t i = 0; i < SYM_DID_COUNT; i++) {
+            if (sym_reads[i].read_ms == 0 || (long)(sym_reads[i].read_ms - sym_round_ms) < 0) {
+              sym_poll_due = true;  // no answer this round, try again
+            }
+          }
+#endif
+          transmit_can_frame(&BMW_6F1_SOC);
+          cmdState = SOC;
+          break;
+        case READ_DTC:
+#ifndef SMALL_FLASH_DEVICE
+          dtc_for_table = true;
+          dtc_answer_done = false;
+          start_uds_request(&BMW_6F1_READ_DTC);
+          cmdState = READ_DTC_WAIT;
+#else
+          cmdState = SOC;
+#endif
           break;
         case CLEAR_DTC:
           transmit_can_frame(&BMW_6F1_CLEAR_DTC);
           cmdState = SOC;  //jump back to normal polling
+          break;
+        case UDS_JOB:  // this slot is the SOC calibration or online balancing request's
           break;
         case OFF:
           break;
@@ -1390,10 +2364,10 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
       transmit_can_frame(&BMW_3FB);
       transmit_can_frame(&BMW_418);
       transmit_can_frame(&BMW_1D0);
-      transmit_can_frame(&BMW_3EC);
+      transmit_with_overrides(BMW_3EC, 0x53);
       transmit_can_frame(&BMW_192);
       transmit_can_frame(&BMW_13E);
-      transmit_can_frame(&BMW_433);
+      transmit_with_overrides(BMW_433, -1);
 
       BMW_433.data.u8[1] = 0x01;  // First 433 message byte1 we send is unique, once we sent initial value send this
 
@@ -1423,7 +2397,7 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
 
       transmit_can_frame(&BMW_3E5);  //Order comes from CAN logs
       transmit_can_frame(&BMW_3E4);
-      transmit_can_frame(&BMW_37B);
+      transmit_with_overrides(BMW_37B, -1);
 
       BMW_3E5.data.u8[0] = 0xFD;  // First 3E5 message byte0 we send is unique, once we sent initial value send this
     }
