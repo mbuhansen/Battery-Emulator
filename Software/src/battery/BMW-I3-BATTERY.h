@@ -92,6 +92,21 @@ class BmwI3Battery : public CanBattery {
   unsigned long minmax_age_min() { return (millis() - ob_minmax_ms) / 60000; }
 #endif  // SMALL_FLASH_DEVICE
 
+  bool cell_reads_ignored() {
+#ifndef SMALL_FLASH_DEVICE
+    return cell_readings_frozen();
+#else
+    return false;
+#endif
+  }
+  // false: keep the min/max in use. May replace the reading with an earlier one.
+  bool minmax_reading_taken(uint16_t& min_mV, uint16_t& max_mV) {
+#ifndef SMALL_FLASH_DEVICE
+    return ob_filter_minmax(min_mV, max_mV);
+#else
+    return true;
+#endif
+  }
   // SOC% raw battery value. Might not always reach 100%
   uint16_t SOC_raw() { return (battery_HVBatt_SOC * 10); }
   // SOC% instrumentation cluster value. Will always reach 100%
@@ -154,21 +169,6 @@ class BmwI3Battery : public CanBattery {
     bool asked;  // a request has been sent
   };
   const SymDidRead& sym_read(uint8_t index) const { return sym_reads[index]; }
-  bool cell_reads_ignored() {
-#ifndef SMALL_FLASH_DEVICE
-    return cell_readings_frozen();
-#else
-    return false;
-#endif
-  }
-  // false: keep the min/max in use. May replace the reading with an earlier one.
-  bool minmax_reading_taken(uint16_t& min_mV, uint16_t& max_mV) {
-#ifndef SMALL_FLASH_DEVICE
-    return ob_filter_minmax(min_mV, max_mV);
-#else
-    return true;
-#endif
-  }
   uint16_t cell_delta_mV() {
     return datalayer_battery->status.cell_max_voltage_mV - datalayer_battery->status.cell_min_voltage_mV;
   }
