@@ -88,6 +88,8 @@ class BmwI3Battery : public CanBattery {
     return (ob_step >= OB_START && ob_step <= OB_RUNNING) || ob_step == OB_STOP ||
            (ob_step >= OB_DONE && ob_seen_balancing && millis() - ob_ended_ms < OB_SETTLE_MS);
   }
+  // false until the first min/max reading after the cell readings were frozen: minmax_age_min() is not valid yet
+  bool minmax_age_known() { return ob_minmax_filtering; }
   // Minutes since min/max last took a reading while the cell readings are frozen
   unsigned long minmax_age_min() { return (millis() - ob_minmax_ms) / 60000; }
 #endif  // SMALL_FLASH_DEVICE
