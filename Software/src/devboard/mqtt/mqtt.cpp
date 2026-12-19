@@ -1427,14 +1427,21 @@ void mqtt_message_received(char* topic_raw, int topic_len, char* data, int data_
   }
 
   if (strcmp(topic, button_command_topics[BTN_STARTBALANCING].c_str()) == 0) {
-    if (battery != nullptr && (battery->supports_balancing() || battery->supports_balancing_request())) {
+    // Online balancing where the battery has it (BMW i3), so the pack stays awake; offline balancing otherwise
+    if (battery != nullptr && battery->supports_online_balancing()) {
+      logging.println("Triggering start online balancing");
+      battery->start_online_balancing();
+    } else if (battery != nullptr && (battery->supports_balancing() || battery->supports_balancing_request())) {
       logging.println("Triggering start balancing");
       battery->initiate_balancing();
     }
   }
 
   if (strcmp(topic, button_command_topics[BTN_STOPBALANCING].c_str()) == 0) {
-    if (battery != nullptr && (battery->supports_balancing() || battery->supports_balancing_request())) {
+    if (battery != nullptr && battery->is_online_balancing_active()) {
+      logging.println("Triggering stop online balancing");
+      battery->stop_online_balancing();
+    } else if (battery != nullptr && (battery->supports_balancing() || battery->supports_balancing_request())) {
       logging.println("Triggering stop balancing");
       battery->end_balancing();
     }
