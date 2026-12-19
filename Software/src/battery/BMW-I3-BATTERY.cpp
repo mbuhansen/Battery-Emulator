@@ -627,6 +627,11 @@ void BmwI3Battery::run_online_balancing(unsigned long currentMillis) {
       if (UserRequestBalancing != NONE || soc_calibration_running()) {
         ob_finish(OB_END_BUSY, false);
       } else {
+        if (!ob_soc_hold) {
+          ob_soc_hold = true;
+          ob_soc_hold_pptt = datalayer_battery->status.real_soc;
+          ob_soc_hold_dash = SOC_dash();
+        }
         ob_set_step(OB_STOP_POWER);
       }
     }
@@ -1236,6 +1241,18 @@ void BmwI3Battery::update_values() {  //This function maps all the values fetche
   } else {
     // Disable: use BMS SOC
     datalayer_battery->status.real_soc = (battery_display_SOC * 50);
+  }
+
+  // The SME's dash SOC jumps up while it balances online (87 % -> 100 % on a test pack) and only comes back
+  // about 10 min after the end. The SOC from before the start is reported until the dash SOC is back at or below
+  // the dash SOC from then, or OB_SOC_HOLD_MAX_MS after the end.
+  if (ob_soc_hold) {
+    if (!is_online_balancing_active() &&
+        (SOC_dash() <= ob_soc_hold_dash || millis() - ob_ended_ms >= OB_SOC_HOLD_MAX_MS)) {
+      ob_soc_hold = false;
+    } else {
+      datalayer_battery->status.real_soc = ob_soc_hold_pptt;
+    }
   }
 #else
   datalayer_battery->status.real_soc = (battery_display_SOC * 50);

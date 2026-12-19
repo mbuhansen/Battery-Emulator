@@ -328,8 +328,13 @@ class BmwI3Battery : public CanBattery {
   unsigned long ob_started_ms = 0;    // when the SME accepted the start
   unsigned long ob_balancing_ms = 0;  // when the SME first reported 01
   unsigned long ob_ended_ms = 0;
-  unsigned long ob_poll_ms = 0;  // last status read
-  unsigned long ob_rest_ms = 0;  // first status 02, 0 = none yet
+  // The SOC reported while the dash SOC jumps during online balancing, see update_values()
+  static constexpr unsigned long OB_SOC_HOLD_MAX_MS = 30 * 60000UL;
+  bool ob_soc_hold = false;
+  uint16_t ob_soc_hold_pptt = 0;  // the SOC reported before the start
+  uint16_t ob_soc_hold_dash = 0;  // the dash SOC then, 0.01 %
+  unsigned long ob_poll_ms = 0;   // last status read
+  unsigned long ob_rest_ms = 0;   // first status 02, 0 = none yet
   // Min/max while the cell readings are frozen: the CSCs bleed 9 min and pause 1 min, and only the readings from the
   // pause are right. A bleeding reading has a delta far above the real one (160 mV against 19 mV on a test pack).
   static constexpr uint16_t OB_MINMAX_MARGIN_MV = 5;
