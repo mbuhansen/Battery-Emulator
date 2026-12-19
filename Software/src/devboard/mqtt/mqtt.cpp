@@ -223,6 +223,38 @@ static bool supports_insulation(Battery* b) {
 static bool supports_balancing_cmd(Battery* b) {
   return b != nullptr && (b->supports_balancing() || b->supports_balancing_request());
 }
+// The MQTT Start/Stop balancing buttons run online balancing where the battery has it (BMW i3), so the pack stays
+// awake. Small flash builds have no online balancing.
+static bool mqtt_uses_online_balancing(Battery* b) {
+#ifndef SMALL_FLASH_DEVICE
+  return b != nullptr && b->supports_online_balancing();
+#else
+  (void)b;
+  return false;
+#endif
+}
+static bool mqtt_online_balancing_active(Battery* b) {
+#ifndef SMALL_FLASH_DEVICE
+  return b != nullptr && b->is_online_balancing_active();
+#else
+  (void)b;
+  return false;
+#endif
+}
+static void mqtt_start_online_balancing(Battery* b) {
+#ifndef SMALL_FLASH_DEVICE
+  b->start_online_balancing();
+#else
+  (void)b;
+#endif
+}
+static void mqtt_stop_online_balancing(Battery* b) {
+#ifndef SMALL_FLASH_DEVICE
+  b->stop_online_balancing();
+#else
+  (void)b;
+#endif
+}
 static bool supports_leaf_metrics(Battery* b) {
   return b != nullptr && user_selected_battery_type == BatteryType::NissanLeaf;
 }
@@ -1427,10 +1459,9 @@ void mqtt_message_received(char* topic_raw, int topic_len, char* data, int data_
   }
 
   if (strcmp(topic, button_command_topics[BTN_STARTBALANCING].c_str()) == 0) {
-    // Online balancing where the battery has it (BMW i3), so the pack stays awake; offline balancing otherwise
-    if (battery != nullptr && battery->supports_online_balancing()) {
+    if (mqtt_uses_online_balancing(battery)) {
       logging.println("Triggering start online balancing");
-      battery->start_online_balancing();
+      mqtt_start_online_balancing(battery);
     } else if (battery != nullptr && (battery->supports_balancing() || battery->supports_balancing_request())) {
       logging.println("Triggering start balancing");
       battery->initiate_balancing();
@@ -1438,9 +1469,9 @@ void mqtt_message_received(char* topic_raw, int topic_len, char* data, int data_
   }
 
   if (strcmp(topic, button_command_topics[BTN_STOPBALANCING].c_str()) == 0) {
-    if (battery != nullptr && battery->is_online_balancing_active()) {
+    if (mqtt_online_balancing_active(battery)) {
       logging.println("Triggering stop online balancing");
-      battery->stop_online_balancing();
+      mqtt_stop_online_balancing(battery);
     } else if (battery != nullptr && (battery->supports_balancing() || battery->supports_balancing_request())) {
       logging.println("Triggering stop balancing");
       battery->end_balancing();
