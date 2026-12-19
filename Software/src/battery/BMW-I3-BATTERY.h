@@ -333,11 +333,8 @@ class BmwI3Battery : public CanBattery {
   // Min/max while the cell readings are frozen: the CSCs bleed 9 min and pause 1 min, and only the readings from the
   // pause are right. A bleeding reading has a delta far above the real one (160 mV against 19 mV on a test pack).
   static constexpr uint16_t OB_MINMAX_MARGIN_MV = 5;
-  static constexpr unsigned long OB_MINMAX_FALLBACK_MS = 12 * 60000UL;
   bool ob_minmax_filtering = false;
   unsigned long ob_minmax_ms = 0;  // last min/max taken
-  uint16_t ob_best_min_mV = 0;     // the reading with the smallest delta since then, 0 = none
-  uint16_t ob_best_max_mV = 0;
   bool ob_filter_minmax(uint16_t& min_mV, uint16_t& max_mV);
   bool ob_holds_contactors_open() { return ob_step >= OB_OPENING && ob_step <= OB_STOP; }
   void ob_set_step(OnlineBalancingStep step);

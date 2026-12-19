@@ -757,8 +757,8 @@ void BmwI3Battery::online_balancing_no_answer() {
 }
 
 // Takes a min/max reading while the cell readings are frozen only when its delta is at most OB_MINMAX_MARGIN_MV above
-// the one in use, which happens in the CSC pauses. Without one for OB_MINMAX_FALLBACK_MS, the reading with the
-// smallest delta in that time is taken, so a delta that really grows still comes through.
+// the one in use, which happens in the CSC pauses. With the contactors open and no current only the bleeding moves
+// the cells, so the min/max in use is kept until such a reading comes, however long that takes.
 bool BmwI3Battery::ob_filter_minmax(uint16_t& min_mV, uint16_t& max_mV) {
   if (!cell_readings_frozen()) {
     ob_minmax_filtering = false;
@@ -771,26 +771,14 @@ bool BmwI3Battery::ob_filter_minmax(uint16_t& min_mV, uint16_t& max_mV) {
   if (!ob_minmax_filtering) {
     ob_minmax_filtering = true;
     ob_minmax_ms = now;
-    ob_best_min_mV = 0;
-    ob_best_max_mV = 0;
   }
   const uint16_t in_use_min = datalayer_battery->status.cell_min_voltage_mV;
   const uint16_t in_use_max = datalayer_battery->status.cell_max_voltage_mV;
   const uint16_t delta = max_mV - min_mV;
-  if (in_use_max < in_use_min || delta > in_use_max - in_use_min + OB_MINMAX_MARGIN_MV) {
-    if (ob_best_max_mV == 0 || delta < ob_best_max_mV - ob_best_min_mV) {
-      ob_best_min_mV = min_mV;
-      ob_best_max_mV = max_mV;
-    }
-    if (now - ob_minmax_ms < OB_MINMAX_FALLBACK_MS) {
-      return false;
-    }
-    min_mV = ob_best_min_mV;
-    max_mV = ob_best_max_mV;
+  if (in_use_min > 0 && in_use_max >= in_use_min && delta > in_use_max - in_use_min + OB_MINMAX_MARGIN_MV) {
+    return false;
   }
   ob_minmax_ms = now;
-  ob_best_min_mV = 0;
-  ob_best_max_mV = 0;
   return true;
 }
 
@@ -1221,6 +1209,7 @@ void BmwI3Battery::update_values() {  //This function maps all the values fetche
   if (is_online_balancing_active()) {
     // Online balancing opens the contactors too, so the Inter-unit Controller takes this pack out as well
     datalayer_battery->status.offline_balancing = true;
+    datalayer_battery->status.balancing_status = BALANCING_STATUS_ACTIVE;  // online balancing too, e.g. for MQTT
   }
 #endif  // SMALL_FLASH_DEVICE
 
