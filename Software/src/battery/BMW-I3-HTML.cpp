@@ -204,13 +204,25 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
   if (strcmp(identifier, "startBalancing") == 0 || strcmp(identifier, "endBalancing") == 0) {
     content.reserve(3072);
     content += "</div><div class='battery-panel'><h3>Balancing</h3>";
-    content += "<h4 style='margin-bottom:1.4em;'>Cell delta now: " + String(batt.cell_delta_mV()) + " mV</h4>";
+    content += "<h4 style='margin-bottom:1.4em;'>Cell delta " +
+               (!batt.cell_readings_frozen() ? String("now")
+                : batt.minmax_age_known()
+                    ? "(read in the CSC pause " + String(batt.minmax_age_min()) + " min ago, cells frozen)"
+                    : String("(cells frozen, waiting for the first reading)")) +
+               ": " + String(batt.cell_delta_mV()) + " mV</h4>";
     const String session = batt.balancing_session_text();
     if (session.length()) {
       content += "<h4>Last balancing session: " + session + "</h4>";
     }
     content +=
         "<h4>Balancing status: " + String(safeArrayAccess(balancingText, 16, batt.ST_balancing_status())) + "</h4>";
+    const String online = batt.online_balancing_text();
+    if (online.length()) {
+      content += "<h4>Online balancing: " + online + "</h4>";
+      if (batt.online_balancing_changing()) {
+        content += "<script>setTimeout(function(){location.reload();},5000);</script>";
+      }
+    }
     // Balancing history from the SME, read after startup and after offline balancing
     for (uint8_t i = 0; i < BmwI3Battery::SYM_DID_COUNT; i++) {
       const BmwI3Battery::SymDidRead& r = batt.sym_read(i);

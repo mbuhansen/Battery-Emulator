@@ -254,8 +254,9 @@ void BatteryNodeCan::send_power_frame() {
   frame.data.u8[2] = (max_dch >> 8) & 0xFF;
   frame.data.u8[3] = max_dch & 0xFF;
   // [4..5] rem_word: bits0..14 = remaining_Wh in 10 Wh steps, bit15 = offline-balancing flag.
-  // (The old dedicated pflags byte was reclaimed for the CRC.) Online balancing (e.g. BMW IX)
-  // does NOT set the flag — that node stays in aggregation.
+  // (The old dedicated pflags byte was reclaimed for the CRC.) Online balancing that keeps the
+  // contactors closed (e.g. BMW IX) does NOT set the flag, that node stays in aggregation. BMW i3
+  // online balancing opens the contactors and sets it.
   const uint32_t rem_wire = agg.remaining_capacity_Wh / IU_REM_WH_WIRE_SCALE;
   uint16_t rem_word = (rem_wire > IU_NODE_REM_VALUE_MASK) ? IU_NODE_REM_VALUE_MASK : (uint16_t)rem_wire;
   if (datalayer.battery.status.offline_balancing || (battery2 && datalayer.battery2.status.offline_balancing) ||
