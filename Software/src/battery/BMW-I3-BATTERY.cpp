@@ -1692,16 +1692,6 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
         dtc_reread_due = false;
         UserRequestDTCread = true;  // show what is left after the erase
       }
-      // The crash flag check and the balancing history are read as soon as the SME answers (SOH read), after
-      // startup and after Stop Balancing, instead of at the end of the ~75 s cell voltage round. A history round
-      // that got no answer is repeated at most every SYM_RETRY_MS.
-      if ((crash_check_due || (sym_poll_due && (sym_round_ms == 0 || currentMillis - sym_round_ms >= SYM_RETRY_MS))) &&
-          battery_info_available &&
-          (cmdState == SOC || cmdState == CELL_VOLTAGE_MINMAX || cmdState == SOH || cmdState == CELL_VOLTAGE_MINMAX2 ||
-           cmdState == CELL_VOLTAGE_CELLNO) &&
-          !uds_answer_pending(currentMillis)) {
-        cmdState = CELL_VOLTAGE_CELLNO_LAST;
-      }
       // A DTC read goes ahead of the normal polling, unless an SME answer is still coming
       if (UserRequestDTCread && cmdState != OFF && cmdState != CLEAR_DTC && cmdState != READ_DTC_WAIT &&
           cmdState != SYM_INFO && cmdState != SOC_CAL && !uds_answer_pending(currentMillis)) {

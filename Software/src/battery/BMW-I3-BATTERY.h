@@ -201,7 +201,6 @@ class BmwI3Battery : public CanBattery {
   // A round where a read got no answer is repeated.
   bool sym_poll_due = true;
   unsigned long sym_round_ms = 0;  // millis() when the current round started
-  static constexpr unsigned long SYM_RETRY_MS = 60000;
   CAN_frame BMW_6F1_SYM = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6F1, .data = {0x07, 0x03, 0x22, 0x00, 0x00}};
   void send_sym_request();
   void handle_sym_response();
