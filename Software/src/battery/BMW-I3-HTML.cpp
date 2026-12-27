@@ -207,6 +207,13 @@ static String sme_time_html(BmwI3Battery& batt) {
   String out = "</div><div class='battery-panel'><h3>SME time (test)</h3>";
   out +=
       "<p>Read after startup, after Stop Balancing and after Read DTC. It can take a few minutes, reload the page.</p>";
+  out += "<h4>0x328 clock at startup</h4><p>System time read from the SME: ";
+  add_seconds(out, batt.clock_read_system_time());
+  out += "<br>Newest balancing record: ";
+  add_seconds(out, batt.clock_read_record_time());
+  out += "<br>0x328 started at: ";
+  add_seconds(out, batt.clock_started_at());
+  out += "</p>";
   for (uint8_t i = 0; i < BmwI3Battery::SYM_DID_COUNT; i++) {
     const BmwI3Battery::SymDidRead& r = batt.sym_read(i);
     if (r.did != 0xDDC9 && i < BmwI3Battery::SYM_HISTORY_COUNT) {
@@ -256,7 +263,7 @@ static String sme_time_html(BmwI3Battery& batt) {
 String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
   String content;
   if (strcmp(identifier, "startBalancing") == 0 || strcmp(identifier, "endBalancing") == 0) {
-    content.reserve(6144);
+    content.reserve(7168);
     content += sme_time_html(batt);
     content += "</div><div class='battery-panel'><h3>Balancing</h3>";
     content += "<h4 style='margin-bottom:1.4em;'>Cell delta " +
