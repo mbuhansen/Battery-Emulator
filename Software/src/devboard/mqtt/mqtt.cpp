@@ -223,29 +223,14 @@ static bool supports_insulation(Battery* b) {
 static bool supports_balancing_cmd(Battery* b) {
   return b != nullptr && (b->supports_balancing() || b->supports_balancing_request());
 }
-// The MQTT Start/Stop balancing buttons run online balancing where the battery has it (BMW i3), so the pack stays
-// awake. Small flash builds have no online balancing.
-static bool mqtt_uses_online_balancing(Battery* b) {
-#ifndef SMALL_FLASH_DEVICE
-  return b != nullptr && b->supports_online_balancing();
-#else
-  (void)b;
-  return false;
-#endif
-}
+// MQTT Start balancing always starts offline balancing. Stop balancing also ends online balancing started from the web
+// page. Small flash builds have no online balancing.
 static bool mqtt_online_balancing_active(Battery* b) {
 #ifndef SMALL_FLASH_DEVICE
   return b != nullptr && b->is_online_balancing_active();
 #else
   (void)b;
   return false;
-#endif
-}
-static void mqtt_start_online_balancing(Battery* b) {
-#ifndef SMALL_FLASH_DEVICE
-  b->start_online_balancing();
-#else
-  (void)b;
 #endif
 }
 static void mqtt_stop_online_balancing(Battery* b) {
@@ -1459,10 +1444,7 @@ void mqtt_message_received(char* topic_raw, int topic_len, char* data, int data_
   }
 
   if (strcmp(topic, button_command_topics[BTN_STARTBALANCING].c_str()) == 0) {
-    if (mqtt_uses_online_balancing(battery)) {
-      logging.println("Triggering start online balancing");
-      mqtt_start_online_balancing(battery);
-    } else if (battery != nullptr && (battery->supports_balancing() || battery->supports_balancing_request())) {
+    if (battery != nullptr && (battery->supports_balancing() || battery->supports_balancing_request())) {
       logging.println("Triggering start balancing");
       battery->initiate_balancing();
     }
