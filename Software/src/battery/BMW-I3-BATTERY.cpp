@@ -494,6 +494,10 @@ String BmwI3Battery::balancing_session_text() {
 
 void BmwI3Battery::send_sym_request() {
   sym_reads[sym_index].asked = true;
+  if (sym_reads[sym_index].did == SYM_SNAPSHOT_21F28A) {
+    start_uds_request(&BMW_6F1_SNAPSHOT_21F28A);
+    return;
+  }
   BMW_6F1_SYM.data.u8[3] = sym_reads[sym_index].did >> 8;
   BMW_6F1_SYM.data.u8[4] = sym_reads[sym_index].did & 0xFF;
   start_uds_request(&BMW_6F1_SYM);
@@ -510,10 +514,16 @@ void BmwI3Battery::handle_sym_response() {
     r.length = uds_rx_length - 3;
     r.stored = (kept - 3) < SYM_DATA_MAX ? (kept - 3) : SYM_DATA_MAX;
     memcpy(r.data, &uds_rx[3], r.stored);
+  } else if (r.did == SYM_SNAPSHOT_21F28A && kept >= 2 && uds_rx[0] == 0x59 && uds_rx[1] == 0x04) {
+    r.nrc = 0;
+    r.length = uds_rx_length - 2;
+    r.stored = (kept - 2) < SYM_DATA_MAX ? (kept - 2) : SYM_DATA_MAX;
+    memcpy(r.data, &uds_rx[2], r.stored);
   } else {
     return;
   }
   r.read_ms = millis();
+  r.sent_s = BMW_328_seconds;
 }
 
 void BmwI3Battery::soc_cal_set_step(SocCalStep step) {
@@ -2078,7 +2088,7 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
             break;
           }
           sym_poll_due = false;
-          for (uint8_t i = 0; i < SYM_DID_COUNT; i++) {
+          for (uint8_t i = 0; i < SYM_HISTORY_COUNT; i++) {
             if (sym_reads[i].read_ms == 0 || (long)(sym_reads[i].read_ms - sym_round_ms) < 0) {
               sym_poll_due = true;  // no answer this round, try again
             }

@@ -58,7 +58,10 @@ class BmwI3Battery : public CanBattery {
   void reset_DTC() { UserRequestDTCreset = true; }
 #ifndef SMALL_FLASH_DEVICE
   bool supports_read_DTC() { return true; }
-  void read_DTC() { UserRequestDTCread = true; }
+  void read_DTC() {
+    UserRequestDTCread = true;
+    sym_poll_due = true;  // TEST BUILD: read the SME times again too
+  }
   DATALAYER_BATTERY_DTC_TYPE& dtc_data() { return datalayer_battery->dtc; }
   // Erase DTC was sent and the DTC read after it has not finished yet (given up after DTC_REREAD_MAX_MS)
   bool dtc_reread_pending() {
@@ -165,8 +168,11 @@ class BmwI3Battery : public CanBattery {
 
   // Balancing history the SME keeps while the pack sleeps, read over UDS 0x22 after it wakes.
   // The response layouts are not documented; they were worked out from reads before and after a balancing.
-  static constexpr uint8_t SYM_DID_COUNT = 3;
-  static constexpr uint8_t SYM_DATA_MAX = 48;
+  static constexpr uint8_t SYM_DID_COUNT = 5;
+  static constexpr uint8_t SYM_HISTORY_COUNT = 3;  // the first entries are the balancing history
+  static constexpr uint8_t SYM_DATA_MAX = 128;
+  // TEST BUILD: not a DID, the entry that sends 19 04 21 F2 8A FF (snapshot stored with DTC 21F28A)
+  static constexpr uint16_t SYM_SNAPSHOT_21F28A = 0x1904;
   struct SymDidRead {
     uint16_t did;
     const char* name;
@@ -175,7 +181,8 @@ class BmwI3Battery : public CanBattery {
     uint8_t nrc;            // negative response code of the last answer, 0 = positive answer
     unsigned long read_ms;  // millis() of the last answer, 0 = not answered yet
     uint8_t data[SYM_DATA_MAX];
-    bool asked;  // a request has been sent
+    bool asked;       // a request has been sent
+    uint32_t sent_s;  // TEST BUILD: the 0x328 seconds last sent when the answer came
   };
   const SymDidRead& sym_read(uint8_t index) const { return sym_reads[index]; }
   uint16_t cell_delta_mV() {
@@ -230,15 +237,23 @@ class BmwI3Battery : public CanBattery {
 
   // 0xDFE2 SYMMETRIERBAND is left out: it answers 7F 22 72 after 5 s, also in the extended session.
   // 0x6516 ST_SYM_MODUS is left out too: it only ever answered 01.
-  SymDidRead sym_reads[SYM_DID_COUNT] = {{0xDDC9, "Last balancing durations"},     // MAX_SYM_DAUER
-                                         {0xDDC6, "Balancings in pack life"},      // HISTO_SYM_DAUER
-                                         {0xDDC8, "Max SOC delta last 5 trips"}};  // SYM_DELTASOC
+  SymDidRead sym_reads[SYM_DID_COUNT] = {{0xDDC9, "Last balancing durations"},    // MAX_SYM_DAUER
+                                         {0xDDC6, "Balancings in pack life"},     // HISTO_SYM_DAUER
+                                         {0xDDC8, "Max SOC delta last 5 trips"},  // SYM_DELTASOC
+                                         {0x1701, "22 17 01 (system time?)"},     // TEST BUILD
+                                         {SYM_SNAPSHOT_21F28A, "19 04 21 F2 8A FF (21F28A snapshot)"}};
   uint8_t sym_index = 0;  // entry of sym_reads being polled while cmdState is SYM_INFO
   // Read after startup and after offline balancing ends: the history cannot change while the pack runs.
   // A round where a read got no answer is repeated.
   bool sym_poll_due = true;
   unsigned long sym_round_ms = 0;  // millis() when the current round started
   CAN_frame BMW_6F1_SYM = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6F1, .data = {0x07, 0x03, 0x22, 0x00, 0x00}};
+  // TEST BUILD: read only
+  static constexpr CAN_frame BMW_6F1_SNAPSHOT_21F28A = {.FD = false,
+                                                        .ext_ID = false,
+                                                        .DLC = 8,
+                                                        .ID = 0x6F1,
+                                                        .data = {0x07, 0x06, 0x19, 0x04, 0x21, 0xF2, 0x8A, 0xFF}};
   void send_sym_request();
   void handle_sym_response();
 
