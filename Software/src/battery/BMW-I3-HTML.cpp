@@ -198,11 +198,73 @@ static bool decode_sym_did(String& out, uint16_t did, const uint8_t* d, uint8_t 
   }
 }
 
+// TEST BUILD: the raw answers that may hold the SME's own time, next to the time sent in 0x328
+static void add_seconds(String& out, uint32_t seconds) {
+  out += String(seconds) + " s (" + String(seconds / 31557600.0f, 2) + " years)";
+}
+
+static String sme_time_html(BmwI3Battery& batt) {
+  String out = "</div><div class='battery-panel'><h3>SME time (test)</h3>";
+  out +=
+      "<p>Read after startup, after Stop Balancing and after Read DTC. It can take a few minutes, reload the page.</p>";
+  out += "<h4>0x328 clock at startup</h4><p>System time read from the SME: ";
+  add_seconds(out, batt.clock_read_system_time());
+  out += "<br>Newest balancing record: ";
+  add_seconds(out, batt.clock_read_record_time());
+  out += "<br>0x328 started at: ";
+  add_seconds(out, batt.clock_started_at());
+  out += "</p>";
+  for (uint8_t i = 0; i < BmwI3Battery::SYM_DID_COUNT; i++) {
+    const BmwI3Battery::SymDidRead& r = batt.sym_read(i);
+    if (r.did != 0xDDC9 && i < BmwI3Battery::SYM_HISTORY_COUNT) {
+      continue;
+    }
+    out += "<h4>" + String(r.did == 0xDDC9 ? "22 DD C9 (balancing records)" : r.name) + "</h4><p>";
+    if (r.read_ms == 0) {
+      out += r.asked ? "No answer</p>" : "Not read yet</p>";
+      continue;
+    }
+    out += "Read " + String((millis() - r.read_ms) / 1000) + " s ago, 0x328 sent then: ";
+    add_seconds(out, r.sent_s);
+    if (r.nrc) {
+      out += "<br>Refused, NRC 0x" + String(r.nrc, HEX) + "</p>";
+      continue;
+    }
+    out += "<br>Raw, " + String(r.length) + " bytes: <span style='word-break:break-word;'>";
+    for (uint8_t b = 0; b < r.stored; b++) {
+      char hex[4];
+      snprintf(hex, sizeof(hex), "%02X ", r.data[b]);
+      out += hex;
+    }
+    out += "</span>";
+    if (r.did == 0xDDC9) {
+      for (uint8_t b = 0; b + 9 <= r.stored; b += 9) {
+        out += "<br>Balanced " + String(be32(&r.data[b])) + " s, SME time ";
+        add_seconds(out, be32(&r.data[b + 4]));
+      }
+    } else if (r.did == 0x1701 && r.stored >= 4) {
+      out += "<br>As seconds: ";
+      add_seconds(out, be32(r.data));
+    } else if (r.did == BmwI3Battery::SYM_SNAPSHOT_21F28A) {
+      // Snapshot DIDs come as <DID> <data>; a 17 01 in there may be the system time
+      for (uint8_t b = 4; b + 6 <= r.stored; b++) {
+        if (r.data[b] == 0x17 && r.data[b + 1] == 0x01) {
+          out += "<br>17 01 found, as seconds: ";
+          add_seconds(out, be32(&r.data[b + 2]));
+        }
+      }
+    }
+    out += "</p>";
+  }
+  return out;
+}
+
 // The balancing history gets a panel of its own, above the Start/Stop Balancing button.
 String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
   String content;
   if (strcmp(identifier, "startBalancing") == 0 || strcmp(identifier, "endBalancing") == 0) {
-    content.reserve(3072);
+    content.reserve(7168);
+    content += sme_time_html(batt);
     content += "</div><div class='battery-panel'><h3>Balancing</h3>";
     content += "<h4 style='margin-bottom:1.4em;'>Cell delta " +
                (!batt.cell_readings_frozen() ? String("now")
@@ -224,7 +286,7 @@ String BmwI3HtmlRenderer::get_command_prefix_html(const char* identifier) {
       }
     }
     // Balancing history from the SME, read after startup and after offline balancing
-    for (uint8_t i = 0; i < BmwI3Battery::SYM_DID_COUNT; i++) {
+    for (uint8_t i = 0; i < BmwI3Battery::SYM_HISTORY_COUNT; i++) {
       const BmwI3Battery::SymDidRead& r = batt.sym_read(i);
       content += "<h4>" + String(r.name) + ": ";
       if (r.read_ms == 0) {
