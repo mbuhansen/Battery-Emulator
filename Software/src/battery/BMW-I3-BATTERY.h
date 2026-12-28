@@ -238,6 +238,11 @@ class BmwI3Battery : public CanBattery {
   // A round where a read got no answer is repeated.
   bool sym_poll_due = true;
   unsigned long sym_round_ms = 0;  // millis() when the current round started
+  // The SME can log a balancing some minutes after it woke up, so after Stop Balancing the history is read again
+  // until a new record is there
+  static constexpr unsigned long SYM_REREAD_INTERVAL_MS = 300000;  // 5 min
+  static constexpr unsigned long SYM_REREAD_MAX_MS = 1800000;      // 30 min after Stop Balancing
+  bool sym_reread_due(unsigned long currentMillis);
   CAN_frame BMW_6F1_SYM = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6F1, .data = {0x07, 0x03, 0x22, 0x00, 0x00}};
   void send_sym_request();
   void handle_sym_response();

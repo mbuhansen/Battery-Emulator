@@ -445,6 +445,15 @@ const BmwI3Battery::SymDidRead* BmwI3Battery::last_balancings() {
   return nullptr;
 }
 
+bool BmwI3Battery::sym_reread_due(unsigned long currentMillis) {
+  if (balancing_session != SESSION_ENDED || !session_ref_valid || currentMillis - session_end_ms >= SYM_REREAD_MAX_MS ||
+      currentMillis - sym_round_ms < SYM_REREAD_INTERVAL_MS) {
+    return false;
+  }
+  const SymDidRead* r = last_balancings();
+  return r && sme_be32(&r->data[4]) == session_ref_sme_time;  // still no new record
+}
+
 String BmwI3Battery::balancing_session_text() {
   switch (balancing_session) {
     case SESSION_NONE:
@@ -2102,7 +2111,7 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
             cmdState = READ_DTC_WAIT;
             break;
           }
-          if (sym_poll_due) {
+          if (sym_poll_due || sym_reread_due(currentMillis)) {
             sym_index = 0;
             sym_round_ms = millis();
             send_sym_request();
