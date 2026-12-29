@@ -247,29 +247,6 @@ class BmwI3Battery : public CanBattery {
   void send_sym_request();
   void handle_sym_response();
 
-  // DTC 21F28A: 0x328 is held back after startup until the SME has told its times, then the clock goes on from the
-  // newest of them: the system time (22 17 01) and the internal time of the balancing records (22 DD C9).
-  enum ClockStep : uint8_t { CLOCK_READ_SYSTEM_TIME, CLOCK_READ_RECORDS, CLOCK_RUNNING };
-  static constexpr uint8_t CLOCK_MAX_TRIES = 8;              // per request, then go on without it
-  static constexpr uint32_t CLOCK_MAX_VALID_S = 1000000000;  // 31 years, sorts out FF FF FF FF
-  ClockStep clock_step = CLOCK_READ_SYSTEM_TIME;
-  uint8_t clock_tries = 0;
-  uint32_t clock_system_time = 0;  // 0 = not read
-  uint32_t clock_record_time = 0;  // newest balancing record, 0 = not read
-  static constexpr CAN_frame BMW_6F1_SYSTEM_TIME = {.FD = false,
-                                                    .ext_ID = false,
-                                                    .DLC = 5,
-                                                    .ID = 0x6F1,
-                                                    .data = {0x07, 0x03, 0x22, 0x17, 0x01}};
-  static constexpr CAN_frame BMW_6F1_BALANCING_RECORDS = {.FD = false,
-                                                          .ext_ID = false,
-                                                          .DLC = 5,
-                                                          .ID = 0x6F1,
-                                                          .data = {0x07, 0x03, 0x22, 0xDD, 0xC9}};
-  void handle_clock_answer();
-  void clock_no_answer();
-  void clock_next_step();
-
   // Last balancing session: the SME time of the newest 0xDDC9 record at Start Balancing. A different
   // newest record read after Stop Balancing means the pack balanced during the session.
   enum BalancingSession : uint8_t { SESSION_NONE, SESSION_RUNNING, SESSION_ENDED };
@@ -388,7 +365,7 @@ class BmwI3Battery : public CanBattery {
   const CAN_frame* online_balancing_request(unsigned long currentMillis);
 
   // SOC calibration and online balancing share one UDS slot in the 640 ms polling
-  enum UdsJob : uint8_t { JOB_SOC_CAL, JOB_ONLINE_BALANCING, JOB_CLOCK };
+  enum UdsJob : uint8_t { JOB_SOC_CAL, JOB_ONLINE_BALANCING };
   UdsJob uds_job = JOB_SOC_CAL;      // whose request the current UDS_JOB slot carries
   bool uds_job_answered = false;     // the SME answered the request of the current UDS_JOB slot
   uint8_t uds_job_resume_state = 0;  // CmdState where polling goes on after the UDS_JOB slot
@@ -783,12 +760,11 @@ class BmwI3Battery : public CanBattery {
   uint8_t BMW_1D0_counter = 0;
   uint8_t BMW_13E_counter = 0;
   uint8_t BMW_380_counter = 0;
-  uint32_t BMW_328_seconds = 243785948;  // Initialized to make the battery think vehicle was made 7.7years ago
-  uint16_t BMW_328_days =
-      9244;  //Time since 1.1.2000. Hacky implementation to make it think current date is 23rd April 2025
-  uint32_t BMS_328_seconds_to_day = 0;  //Counter to keep track of days uptime
-  unsigned long previousMillisClock = 0;
-  void update_vehicle_clock(unsigned long currentMillis);
+  // Time sent in 0x328 while Battery Emulator has no real time
+  static constexpr uint32_t BMW_328_FALLBACK_SECONDS = 243785948;  // the vehicle was made 7.7 years ago
+  static constexpr uint32_t BMW_328_FALLBACK_DAYS = 9244;          // 22nd April 2025, day 1 = 1.1.2000
+  static constexpr uint64_t BMW_328_TIME_WAIT_MS = 60000;          // how long to wait for NTP after startup
+  bool update_vehicle_time();
 
   bool battery_awake = false;
   bool battery_info_available = false;

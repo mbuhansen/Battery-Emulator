@@ -7,6 +7,8 @@
 #include "../devboard/utils/common_functions.h"  //For CRC table
 #include "../devboard/utils/events.h"
 #include "../devboard/utils/logging.h"  //For debug logging
+#include "../devboard/utils/millis64.h"
+#include "../devboard/utils/system_clock.h"
 #include "BATTERIES.h"
 
 /* Do not change code below unless you are sure what you are doing */
@@ -504,47 +506,6 @@ void BmwI3Battery::send_sym_request() {
   BMW_6F1_SYM.data.u8[3] = sym_reads[sym_index].did >> 8;
   BMW_6F1_SYM.data.u8[4] = sym_reads[sym_index].did & 0xFF;
   start_uds_request(&BMW_6F1_SYM);
-}
-
-// The answer to the clock request of the UDS_JOB slot
-void BmwI3Battery::handle_clock_answer() {
-  const uint16_t kept = uds_rx_length < UDS_RX_MAX ? uds_rx_length : UDS_RX_MAX;
-  if (clock_step == CLOCK_READ_SYSTEM_TIME && kept >= 7 && uds_rx[0] == 0x62 && uds_rx[1] == 0x17 &&
-      uds_rx[2] == 0x01) {
-    const uint32_t t = sme_be32(&uds_rx[3]);
-    clock_system_time = t < CLOCK_MAX_VALID_S ? t : 0;
-    clock_next_step();
-  } else if (clock_step == CLOCK_READ_RECORDS && kept >= 12 && uds_rx[0] == 0x62 && uds_rx[1] == 0xDD &&
-             uds_rx[2] == 0xC9) {
-    for (uint16_t i = 3; i + 9 <= kept; i += 9) {  // uint32 duration s, uint32 SME time s, flag
-      const uint32_t t = sme_be32(&uds_rx[i + 4]);
-      if (t < CLOCK_MAX_VALID_S && t > clock_record_time) {
-        clock_record_time = t;
-      }
-    }
-    clock_next_step();
-  } else {
-    clock_no_answer();
-  }
-}
-
-void BmwI3Battery::clock_no_answer() {
-  if (++clock_tries >= CLOCK_MAX_TRIES) {
-    clock_next_step();
-  }
-}
-
-void BmwI3Battery::clock_next_step() {
-  clock_tries = 0;
-  if (clock_step == CLOCK_READ_SYSTEM_TIME) {
-    clock_step = CLOCK_READ_RECORDS;
-    return;
-  }
-  const uint32_t newest = clock_system_time > clock_record_time ? clock_system_time : clock_record_time;
-  if (newest > 0) {
-    BMW_328_seconds = newest + 1;
-  }  // otherwise the fixed start value
-  clock_step = CLOCK_RUNNING;
 }
 
 // The answer to the 0x22 request of sym_reads[sym_index]
@@ -1564,9 +1525,7 @@ void BmwI3Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
       if (cmdState == UDS_JOB) {
         if (collect_uds_answer(rx_frame)) {
           uds_job_answered = true;
-          if (uds_job == JOB_CLOCK) {
-            handle_clock_answer();
-          } else if (uds_job == JOB_SOC_CAL) {
+          if (uds_job == JOB_SOC_CAL) {
             handle_soc_cal_answer();
           } else {
             handle_online_balancing_answer();
@@ -1754,19 +1713,33 @@ void BmwI3Battery::monitor_contactor_engagement(unsigned long currentMillis) {
   }
 }
 
-// Vehicle clock sent in 0x328. Follows real time also while CAN is stopped, since the SME keeps its own time during
-// balancing sleep and sets DTC 21F28A if it cannot match the two after wake-up.
-void BmwI3Battery::update_vehicle_clock(unsigned long currentMillis) {
-  uint32_t elapsed_s = (currentMillis - previousMillisClock) / 1000;
-  previousMillisClock += elapsed_s * 1000;  // keep the remainder, so the clock does not drift
-  BMW_328_seconds += elapsed_s;
-  BMS_328_seconds_to_day += elapsed_s;
-  BMW_328_days += BMS_328_seconds_to_day / 86400;
-  BMS_328_seconds_to_day %= 86400;
+// Fills in 0x328 with the real time, so the SME sees a clock that never stops or goes back, also when the emulator was
+// without power. Otherwise it sets DTC 21F28A. Returns false while still waiting for the real time after startup.
+bool BmwI3Battery::update_vehicle_time() {
+  static constexpr uint64_t UTC_S_AT_2000 = 946684800;  // 1.1.2000 in Unix seconds
+  static constexpr uint32_t SECONDS_PER_DAY = 86400;
+  const uint64_t utc_s = clock_utc_s();
+  uint32_t seconds;
+  uint32_t days;
+  if (utc_s > UTC_S_AT_2000) {
+    seconds = (uint32_t)(utc_s - UTC_S_AT_2000);
+    days = seconds / SECONDS_PER_DAY + 1;
+  } else if (millis64() >= BMW_328_TIME_WAIT_MS) {
+    const uint32_t uptime_s = (uint32_t)(millis64() / 1000);
+    seconds = BMW_328_FALLBACK_SECONDS + uptime_s;
+    days = BMW_328_FALLBACK_DAYS + uptime_s / SECONDS_PER_DAY;
+  } else {
+    return false;
+  }
+  for (uint8_t i = 0; i < 4; i++) {
+    BMW_328.data.u8[i] = (uint8_t)(seconds >> (8 * i));
+  }
+  BMW_328.data.u8[4] = (uint8_t)(days & 0xFF);
+  BMW_328.data.u8[5] = (uint8_t)((days >> 8) & 0xFF);
+  return true;
 }
 
 void BmwI3Battery::transmit_can(unsigned long currentMillis) {
-  update_vehicle_clock(currentMillis);
 
   // Handle balancing mode request - simulates real car shutdown sequence from discharge log
   // (timed from balancing start = 0x3E9 byte2 -> 0x41, the charge-finished signal):
@@ -2032,9 +2005,7 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
       // said it is coming, then polling goes on where it was
       if (cmdState == UDS_JOB && !uds_answer_pending(currentMillis)) {
         if (!uds_job_answered) {
-          if (uds_job == JOB_CLOCK) {
-            clock_no_answer();
-          } else if (uds_job == JOB_SOC_CAL) {
+          if (uds_job == JOB_SOC_CAL) {
             soc_cal_fail(CAL_FAIL_NO_ANSWER);
           } else {
             online_balancing_no_answer();
@@ -2045,10 +2016,7 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
       if (cmdState != OFF && cmdState != CLEAR_DTC && cmdState != READ_DTC_WAIT && cmdState != SYM_INFO &&
           cmdState != UDS_JOB && !uds_answer_pending(currentMillis)) {
         const CAN_frame* job_request = nullptr;
-        if (clock_step != CLOCK_RUNNING) {
-          uds_job = JOB_CLOCK;
-          job_request = clock_step == CLOCK_READ_SYSTEM_TIME ? &BMW_6F1_SYSTEM_TIME : &BMW_6F1_BALANCING_RECORDS;
-        } else if (soc_cal_wants_uds()) {
+        if (soc_cal_wants_uds()) {
           uds_job = JOB_SOC_CAL;
           job_request = soc_cal_step == CAL_WRITE ? &BMW_6F1_SOC_RECAL : &BMW_6F1_SOC_RAW;
         } else if ((job_request = online_balancing_request(currentMillis)) != nullptr) {
@@ -2187,15 +2155,10 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
       previousMillis1000 = currentMillis;
       //BMW_328 byte0-3 = Second Counter (T_SEC_COU_REL) time_second_counter_relative
       // This signal shows the time in seconds since the system time was started (typically in the factory)
-      BMW_328.data.u8[0] = (uint8_t)(BMW_328_seconds & 0xFF);
-      BMW_328.data.u8[1] = (uint8_t)((BMW_328_seconds >> 8) & 0xFF);
-      BMW_328.data.u8[2] = (uint8_t)((BMW_328_seconds >> 16) & 0xFF);
-      BMW_328.data.u8[3] = (uint8_t)((BMW_328_seconds >> 24) & 0xFF);
       //BMW_328 byte 4-5 = Day Counter (T_DAY_COU_ABSL) time_day_counter_absolute
       //This value goes from 1 ... 65543
       // Day 1 = 1.1.2000 ... Day 65543 = year 2179
-      BMW_328.data.u8[4] = (uint8_t)(BMW_328_days & 0xFF);
-      BMW_328.data.u8[5] = (uint8_t)((BMW_328_days >> 8) & 0xFF);
+      const bool vehicle_time_known = update_vehicle_time();
 
       BMW_3F9.data.u8[1] = ((BMW_3F9.data.u8[1] & 0xF0) + alive_counter_1000ms);
       BMW_3F9.data.u8[0] = calculateCRC(BMW_3F9, 8, 0x38);
@@ -2206,10 +2169,9 @@ void BmwI3Battery::transmit_can(unsigned long currentMillis) {
       alive_counter_1000ms = increment_alive_counter(alive_counter_1000ms);
 
       transmit_can_frame(&BMW_3E8);  //Order comes from CAN logs
-#ifndef SMALL_FLASH_DEVICE
-      if (clock_step == CLOCK_RUNNING)  // not before the SME's own times are read
-#endif
+      if (vehicle_time_known) {
         transmit_can_frame(&BMW_328);
+      }
       transmit_can_frame(&BMW_3F9);
       transmit_can_frame(&BMW_2E2);
       transmit_can_frame(&BMW_41D);
