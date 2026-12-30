@@ -14,7 +14,7 @@
 #include "../Software/src/inverter/KOSTAL-RS485.h"
 
 // The inverter reset: the Kostal must see the emulator disappear and come back as after a boot,
-// without the emulator raising an error or opening the contactors under load.
+// without the emulator raising an error or opening GPIO33 under load. The batteries stay allowed to be closed.
 
 class KostalReset : public ::testing::Test {
  protected:
@@ -36,14 +36,26 @@ class KostalReset : public ::testing::Test {
     request(0x84a);
     run(31);
     ASSERT_TRUE(allowed());
+    clear_pin_writes();
   }
 
   void TearDown() override {
-    user_selected_inverter_contactor_mode = inverter_contactor_mode_enum::NoWorkaround;
+    contactor_control_enabled = false;
     setBatteryPause(false, false, EquipmentStop::UNCHANGED, false);
     Serial2.rx_buffer.clear();
     Serial2.tx_buffer.clear();
     set_millis64(0);
+  }
+
+  // What GPIO33 was last driven to, -1 if untouched since the last clear_pin_writes()
+  int gpio33() {
+    int value = -1;
+    for (const PinWrite& write : get_pin_writes()) {
+      if (write.pin == SECONDARY_CONTACTOR_PIN) {
+        value = write.value;
+      }
+    }
+    return value;
   }
 
   bool allowed() { return datalayer.system.status.inverter_allows_contactor_closing; }
@@ -88,26 +100,28 @@ TEST_F(KostalReset, OpensAndStaysSilentThenStartsOverAsAfterBoot) {
   kostal.request_reset(60);
   run(1);
   EXPECT_TRUE(emulator_pause_request_ON);
-  EXPECT_TRUE(allowed());
+  EXPECT_EQ(gpio33(), -1);
   EXPECT_EQ(request(0x44a), 64u) << "The inverter must be able to read the 0 A limits";
 
   run(3);
-  EXPECT_FALSE(allowed());
+  EXPECT_EQ(gpio33(), HIGH);
+  EXPECT_TRUE(allowed());
   EXPECT_EQ(request(0x44a), 0u);
   run(50);
   EXPECT_EQ(request(0x84a), 0u);
-  EXPECT_FALSE(allowed());
+  EXPECT_EQ(gpio33(), HIGH);
   EXPECT_NE(get_event_pointer(EVENT_MODBUS_INVERTER_MISSING)->state, EVENT_STATE_ACTIVE);
 
   run(12);
   EXPECT_FALSE(emulator_pause_request_ON);
-  EXPECT_FALSE(allowed());
+  EXPECT_EQ(gpio33(), HIGH);
   EXPECT_EQ(request(0x44a), 0u) << "Cyclic data waits for the battery info, as after a boot";
   EXPECT_EQ(request(0x84a), 40u);
   EXPECT_EQ(request(0x44a), 64u);
   run(29);
-  EXPECT_FALSE(allowed());
+  EXPECT_EQ(gpio33(), HIGH);
   run(3);
+  EXPECT_EQ(gpio33(), LOW);
   EXPECT_TRUE(allowed());
 }
 
@@ -118,7 +132,7 @@ TEST_F(KostalReset, GivesUpInsteadOfOpeningUnderLoad) {
   EXPECT_TRUE(emulator_pause_request_ON);
   run(5);
   EXPECT_FALSE(emulator_pause_request_ON);
-  EXPECT_TRUE(allowed());
+  EXPECT_EQ(gpio33(), -1);
   EXPECT_EQ(request(0x44a), 64u);
 }
 
@@ -130,11 +144,11 @@ TEST_F(KostalReset, KeepsAPauseTheUserAskedFor) {
   EXPECT_TRUE(emulator_pause_request_ON);
 }
 
-TEST_F(KostalReset, AlwaysClosedModeOnlyDropsTheCommunication) {
-  user_selected_inverter_contactor_mode = inverter_contactor_mode_enum::AlwaysClosed;
+TEST_F(KostalReset, LeavesGpio33AloneWithGpioContactorControl) {
+  contactor_control_enabled = true;
   kostal.request_reset(60);
   run(10);
-  EXPECT_TRUE(allowed());
+  EXPECT_EQ(gpio33(), -1);
   EXPECT_EQ(request(0x44a), 0u);
 }
 

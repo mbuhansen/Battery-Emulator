@@ -237,7 +237,9 @@ void KostalInverterProtocol::end_reset_pause() {
 
 /* Inverter reset. The inverter sometimes hangs while connecting to the battery and only recovers once the
    battery has been gone for a while. This gives it that without a power cut, so the batteries keep running:
-   pause, open the contactors at low current, stay silent on RS485, then start over as after a boot.
+   pause, open the secondary contactor (GPIO33) at low current, as when the inverter itself asks for open, stay
+   silent on RS485, then start over as after a boot. inverter_allows_contactor_closing is left alone, so the
+   batteries stay connected behind that contactor.
    Returns true while silent, when nothing may be received or answered. */
 bool KostalInverterProtocol::handle_reset() {
   const unsigned long now = millis();
@@ -274,15 +276,14 @@ bool KostalInverterProtocol::handle_reset() {
         }
         return false;
       }
-      // Both timers would allow closing again
+      // Both timers would close GPIO33 again
       startupTimerActive = false;
       contactorcloseTimerActive = false;
-      setInverterAllowsContactorClosing(false);  // Has no effect in the always closed contactor modes
-      if (!datalayer.system.status.inverter_allows_contactor_closing && !contactor_control_enabled) {
-        // With GPIO contactor control this pin can be the negative contactor, which opens by itself
+      if (!contactor_control_enabled) {  // With GPIO contactor control this pin can be the negative contactor
         digitalWrite(SECONDARY_CONTACTOR_PIN, HIGH);
+        dbg_message("GPIO33 -> HIGH (Inverter reset)");
       }
-      dbg_message("Inverter reset: contactors open, RS485 silent");
+      dbg_message("Inverter reset: RS485 silent");
       reset_state = ResetState::OFFLINE;
       reset_state_start = now;
       return true;
@@ -291,7 +292,7 @@ bool KostalInverterProtocol::handle_reset() {
       if (now - reset_state_start < reset_offline_ms) {
         return true;
       }
-      // Start over as after a boot. Closing is allowed again by the timer that the battery info request starts.
+      // Start over as after a boot. GPIO33 closes again by the timer that the battery info request starts.
       info_sent = false;
       startupMillis = 0;
       f2_startup_count = 0;
