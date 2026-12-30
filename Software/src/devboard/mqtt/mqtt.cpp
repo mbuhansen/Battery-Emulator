@@ -17,6 +17,7 @@
 #include "../../devboard/network/hostname.h"
 #include "../../devboard/network/network_status.h"
 #include "../../devboard/safety/safety.h"
+#include "../../inverter/INVERTERS.h"
 #include "../../lib/bblanchon-ArduinoJson/ArduinoJson.h"
 #include "../utils/events.h"
 #include "../utils/timer.h"
@@ -292,6 +293,11 @@ static bool tesla_soc_reset_available(Battery* unused) {
   return tesla_software_reset(TeslaReset::SOC, false) > 0;
 }
 
+// Only offered when the selected inverter protocol implements it
+static bool inverter_reset_available(Battery* unused) {
+  return inverter != nullptr && inverter->supports_reset();
+}
+
 #ifndef SMALL_FLASH_DEVICE
 static bool supports_bmwi3_soc_havrla(Battery* b) {
   return b != nullptr && user_selected_battery_type == BatteryType::BmwI3;
@@ -464,6 +470,8 @@ static const SensorConfig buttonConfigs[] = {
     // Only published when a Tesla pack is configured.
     {"TESLA_BMS_RESET", "Tesla BMS Reset", nullptr, nullptr, tesla_bms_reset_available},
     {"TESLA_SOC_RESET", "Tesla SOC Reset", nullptr, nullptr, tesla_soc_reset_available},
+    // Only published when the selected inverter supports it.
+    {"INVERTERRESET", "Inverter reset", nullptr, nullptr, inverter_reset_available},
     {"STARTBALANCING", "Start balancing", nullptr, nullptr, supports_balancing_cmd},
     {"STOPBALANCING", "Stop balancing", nullptr, nullptr, supports_balancing_cmd}};
 
@@ -482,6 +490,7 @@ enum ButtonCommand {
   BTN_STOPBALANCING,
   BTN_SET_LIMITS,
   BTN_ESPNOW_RUN,
+  BTN_INVERTERRESET,
   BTN_SET_SCALESOC,
   BTN_RESET_DTC,
   BTN_SET_VOLTLIMITS,
@@ -492,9 +501,9 @@ enum ButtonCommand {
   BTN_COUNT
 };
 static const char* button_commands[BTN_COUNT] = {
-    "BMSRESET",          "PAUSE",           "RESUME",         "RESTART",        "STOP",
-    "TESLA_BMS_RESET",   "TESLA_SOC_RESET", "STARTBALANCING", "STOPBALANCING",  "SET_LIMITS",
-    "ESPNOW_RUN",        "SET_SCALESOC",    "RESET_DTC",      "SET_VOLTLIMITS", "SET_SOCSCALING",
+    "BMSRESET",          "PAUSE",          "RESUME",         "RESTART",        "STOP",       "TESLA_BMS_RESET",
+    "TESLA_SOC_RESET",   "STARTBALANCING", "STOPBALANCING",  "SET_LIMITS",     "ESPNOW_RUN", "INVERTERRESET",
+    "SET_SCALESOC",      "RESET_DTC",      "SET_VOLTLIMITS", "SET_SOCSCALING",
 #ifndef SMALL_FLASH_DEVICE
     "SET_BMWI3_SOCHAVR",
 #endif  // SMALL_FLASH_DEVICE
@@ -856,6 +865,8 @@ static const char* button_discovery_icon(const char* command) {
     return "mdi:restart-alert";
   if (strcmp(command, "TESLA_SOC_RESET") == 0)
     return "mdi:battery-check-outline";
+  if (strcmp(command, "INVERTERRESET") == 0)
+    return "mdi:connection";
   if (strcmp(command, "STARTBALANCING") == 0)
     return "mdi:scale-balance";
   if (strcmp(command, "STOPBALANCING") == 0)
@@ -1426,6 +1437,24 @@ void mqtt_message_received(char* topic_raw, int topic_len, char* data, int data_
 
   if (strcmp(topic, button_command_topics[BTN_STOP].c_str()) == 0) {
     setBatteryPause(true, false, EquipmentStop::STOP);
+  }
+
+  // The Home Assistant button sends "PRESS", which uses the default time. A number as payload is the time in
+  // seconds the inverter sees no emulator. A retained copy would repeat the reset on every reconnect.
+  if (strcmp(topic, button_command_topics[BTN_INVERTERRESET].c_str()) == 0 && inverter_reset_available(nullptr)) {
+    if (retained) {
+      logging.println("MQTT: INVERTERRESET retained copy ignored, publish it without retain");
+    } else {
+      long offline_s = InverterProtocol::RESET_OFFLINE_DEFAULT_S;
+      if (data_len > 0 && isdigit((unsigned char)data[0])) {
+        char payload[8] = {0};
+        memcpy(payload, data, std::min((size_t)data_len, sizeof(payload) - 1));
+        offline_s = constrain(atol(payload), (long)InverterProtocol::RESET_OFFLINE_MIN_S,
+                              (long)InverterProtocol::RESET_OFFLINE_MAX_S);
+      }
+      logging.println("MQTT: Triggering inverter reset");
+      inverter->request_reset((uint16_t)offline_s);
+    }
   }
 
   // Same routines as the Advanced page "BMS Reset" and "SOC Reset" buttons. If the battery

@@ -1,6 +1,7 @@
 #ifndef BYD_KOSTAL_RS485_H
 #define BYD_KOSTAL_RS485_H
 #include <stdint.h>
+#include <atomic>
 #include "Rs485InverterProtocol.h"
 
 #define SECONDARY_CONTACTOR_PIN 33
@@ -11,6 +12,8 @@ class KostalInverterProtocol : public Rs485InverterProtocol {
   bool setup() override;
   void receive();
   void update_values();
+  bool supports_reset() override { return true; }
+  void request_reset(uint16_t offline_s) override;
   static constexpr const char* Name = "BYD HVS/HVM via Kostal RS485";
 
  private:
@@ -36,6 +39,20 @@ class KostalInverterProtocol : public Rs485InverterProtocol {
   bool contactorcloseTimerActive = false;
   unsigned long startupTimerStart = 0;
   bool startupTimerActive = false;
+
+  /* Inverter reset, see handle_reset() */
+  enum class ResetState : uint8_t { IDLE, WAIT_FOR_LOW_CURRENT, OFFLINE };
+  static constexpr unsigned long RESET_PAUSE_MIN_MS = 2000;       // Lets the inverter read the 0 A limits first
+  static constexpr unsigned long RESET_PAUSE_TIMEOUT_MS = 10000;  // Still current after this: give up
+  static constexpr int16_t RESET_MAX_CURRENT_dA = 18;             // Same limit as the battery pause uses
+  static constexpr uint8_t RESET_RECONNECT_GRACE = 120;           // Seconds the inverter gets to start polling again
+  bool handle_reset();
+  void end_reset_pause();
+  std::atomic<uint16_t> reset_request_s{0};  // Written by the MQTT task, 0 = no request
+  ResetState reset_state = ResetState::IDLE;
+  unsigned long reset_state_start = 0;
+  unsigned long reset_offline_ms = 0;
+  bool reset_owns_pause = false;
 
   uint16_t rx_index = 0;
   bool RX_allow = false;

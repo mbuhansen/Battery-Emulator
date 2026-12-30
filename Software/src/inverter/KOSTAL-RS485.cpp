@@ -1,8 +1,11 @@
 #include "KOSTAL-RS485.h"
 #include <algorithm>
+#include <cstdlib>
 #include "../battery/BATTERIES.h"
+#include "../communication/contactorcontrol/comm_contactorcontrol.h"
 #include "../datalayer/datalayer.h"
 #include "../devboard/hal/hal.h"
+#include "../devboard/safety/safety.h"
 #include "../devboard/utils/events.h"
 #include "INVERTERS.h"
 
@@ -204,6 +207,11 @@ void KostalInverterProtocol::update_values() {
 
   register_content_ok = true;
 
+  if (reset_state == ResetState::OFFLINE) {
+    // We are the silent part, so this must not raise the inverter missing error
+    incoming_message_counter = RS485_HEALTHY;
+  }
+
   if (incoming_message_counter > 0) {
     incoming_message_counter--;
   }
@@ -215,9 +223,100 @@ void KostalInverterProtocol::update_values() {
   }
 }
 
+void KostalInverterProtocol::request_reset(uint16_t offline_s) {
+  reset_request_s = offline_s;
+}
+
+void KostalInverterProtocol::end_reset_pause() {
+  // Leave the pause alone if someone else asked for it, or if the equipment stop was used meanwhile
+  if (reset_owns_pause && !datalayer.system.info.equipment_stop_active) {
+    setBatteryPause(false, false, EquipmentStop::UNCHANGED, false);
+  }
+  reset_owns_pause = false;
+}
+
+/* Inverter reset. The inverter sometimes hangs while connecting to the battery and only recovers once the
+   battery has been gone for a while. This gives it that without a power cut, so the batteries keep running:
+   pause, open the contactors at low current, stay silent on RS485, then start over as after a boot.
+   Returns true while silent, when nothing may be received or answered. */
+bool KostalInverterProtocol::handle_reset() {
+  const unsigned long now = millis();
+  const uint16_t request_s = reset_request_s.exchange(0);
+
+  switch (reset_state) {
+    case ResetState::IDLE:
+      if (request_s == 0) {
+        return false;
+      }
+      if (datalayer.system.status.bms_reset_status != BMS_RESET_IDLE) {
+        dbg_message("Inverter reset ignored, a BMS reset is ongoing");
+        return false;
+      }
+      logging.printf("Inverter reset: requested, %u s offline\n", request_s);
+      reset_offline_ms = request_s * 1000UL;
+      reset_owns_pause = !emulator_pause_request_ON;
+      if (reset_owns_pause) {
+        setBatteryPause(true, false, EquipmentStop::UNCHANGED, false);
+      }
+      reset_state = ResetState::WAIT_FOR_LOW_CURRENT;
+      reset_state_start = now;
+      return false;
+
+    case ResetState::WAIT_FOR_LOW_CURRENT:
+      if (now - reset_state_start < RESET_PAUSE_MIN_MS) {
+        return false;
+      }
+      if (std::abs((int)datalayer.aggregate.current_dA) >= RESET_MAX_CURRENT_dA) {
+        if (now - reset_state_start >= RESET_PAUSE_TIMEOUT_MS) {
+          dbg_message("Inverter reset aborted, still current on the battery");
+          end_reset_pause();
+          reset_state = ResetState::IDLE;
+        }
+        return false;
+      }
+      // Both timers would allow closing again
+      startupTimerActive = false;
+      contactorcloseTimerActive = false;
+      setInverterAllowsContactorClosing(false);  // Has no effect in the always closed contactor modes
+      if (!datalayer.system.status.inverter_allows_contactor_closing && !contactor_control_enabled) {
+        // With GPIO contactor control this pin can be the negative contactor, which opens by itself
+        digitalWrite(SECONDARY_CONTACTOR_PIN, HIGH);
+      }
+      dbg_message("Inverter reset: contactors open, RS485 silent");
+      reset_state = ResetState::OFFLINE;
+      reset_state_start = now;
+      return true;
+
+    case ResetState::OFFLINE:
+      if (now - reset_state_start < reset_offline_ms) {
+        return true;
+      }
+      // Start over as after a boot. Closing is allowed again by the timer that the battery info request starts.
+      info_sent = false;
+      startupMillis = 0;
+      f2_startup_count = 0;
+      rx_index = 0;
+      CYCLIC_DATA[61] = 0x01;  // First frame
+      incoming_message_counter = RESET_RECONNECT_GRACE;
+      end_reset_pause();
+      reset_state = ResetState::IDLE;
+      dbg_message("Inverter reset: RS485 active again");
+      return false;
+  }
+  return false;
+}
+
 void KostalInverterProtocol::receive()  // Runs as fast as possible to handle the serial stream
 {
   currentMillis = millis();
+
+  if (handle_reset()) {
+    while (Serial2.available()) {
+      Serial2.read();
+    }
+    rx_index = 0;
+    return;
+  }
 
   // Auto-reset startupTimerActive after 30 seconds
   if (startupTimerActive && (millis() - startupTimerStart >= 30000)) {
