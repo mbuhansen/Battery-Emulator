@@ -86,7 +86,7 @@ class InverterProtocol {
   // offline_s is how long the inverter should see no emulator.
   virtual void request_reset(uint16_t /*offline_s*/) {}
 
-  static constexpr uint16_t RESET_OFFLINE_DEFAULT_S = 240;
+  static constexpr uint16_t RESET_OFFLINE_DEFAULT_S = 60;
   static constexpr uint16_t RESET_OFFLINE_MIN_S = 10;
   static constexpr uint16_t RESET_OFFLINE_MAX_S = 900;
 };
