@@ -38,6 +38,8 @@ class HardwareSerial : public Stream {
  public:
   std::string rx_buffer;
   std::string tx_buffer;
+  int tx_space = 1024;
+  int availableForWrite() { return tx_space; }
   // Implement ALL pure virtual functions from base classes
   int available() override { return rx_buffer.size(); }
   int read() override {

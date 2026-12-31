@@ -1,6 +1,7 @@
 #ifndef INVERTER_PROTOCOL_H
 #define INVERTER_PROTOCOL_H
 
+#include <stdint.h>
 #include <vector>
 
 enum class InverterProtocolType {
@@ -34,6 +35,7 @@ enum class InverterProtocolType {
   DeyeBOS = 26,
   GivEnergyLV485 = 27,
 #endif
+  InterUnitNode = 28,  // This node acts as a battery Node in a multi-unit setup
   Highest
 };
 
@@ -74,6 +76,19 @@ class InverterProtocol {
 
   // Some inverters are slow to boot; suppress the CAN-missing fault during a startup grace window.
   virtual bool needs_can_startup_grace() { return false; }
+
+  // Inverter reset: act towards the inverter as if the emulator had been switched off for a while, so the
+  // inverter connects to the battery again. The emulator and the batteries keep running meanwhile.
+  // An override returning true gets the MQTT command INVERTERRESET and its Home Assistant button.
+  virtual bool supports_reset() { return false; }
+
+  // Called from the MQTT task, so an override should only store the request and act on it in its own loop.
+  // offline_s is how long the inverter should see no emulator.
+  virtual void request_reset(uint16_t /*offline_s*/) {}
+
+  static constexpr uint16_t RESET_OFFLINE_DEFAULT_S = 60;
+  static constexpr uint16_t RESET_OFFLINE_MIN_S = 10;
+  static constexpr uint16_t RESET_OFFLINE_MAX_S = 900;
 };
 
 extern InverterProtocol* inverter;

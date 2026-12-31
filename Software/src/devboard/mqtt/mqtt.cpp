@@ -17,6 +17,7 @@
 #include "../../devboard/network/hostname.h"
 #include "../../devboard/network/network_status.h"
 #include "../../devboard/safety/safety.h"
+#include "../../inverter/INVERTERS.h"
 #include "../../lib/bblanchon-ArduinoJson/ArduinoJson.h"
 #include "../utils/events.h"
 #include "../utils/timer.h"
@@ -220,6 +221,26 @@ static bool supports_byd_metrics(Battery* b) {
 static bool supports_insulation(Battery* b) {
   return b != nullptr && b->supports_insulation_resistance();
 }
+static bool supports_balancing_cmd(Battery* b) {
+  return b != nullptr && (b->supports_balancing() || b->supports_balancing_request());
+}
+// MQTT Start balancing always starts offline balancing. Stop balancing also ends online balancing started from the web
+// page. Small flash builds have no online balancing.
+static bool mqtt_online_balancing_active(Battery* b) {
+#ifndef SMALL_FLASH_DEVICE
+  return b != nullptr && b->is_online_balancing_active();
+#else
+  (void)b;
+  return false;
+#endif
+}
+static void mqtt_stop_online_balancing(Battery* b) {
+#ifndef SMALL_FLASH_DEVICE
+  b->stop_online_balancing();
+#else
+  (void)b;
+#endif
+}
 static bool supports_leaf_metrics(Battery* b) {
   return b != nullptr && user_selected_battery_type == BatteryType::NissanLeaf;
 }
@@ -270,6 +291,11 @@ static bool tesla_bms_reset_available(Battery* unused) {
 }
 static bool tesla_soc_reset_available(Battery* unused) {
   return tesla_software_reset(TeslaReset::SOC, false) > 0;
+}
+
+// Only offered when the selected inverter protocol implements it
+static bool inverter_reset_available(Battery* unused) {
+  return inverter != nullptr && inverter->supports_reset();
 }
 
 #ifndef SMALL_FLASH_DEVICE
@@ -443,7 +469,11 @@ static const SensorConfig buttonConfigs[] = {
     {"STOP", "Open Contactors", nullptr, nullptr, nullptr},
     // Only published when a Tesla pack is configured.
     {"TESLA_BMS_RESET", "Tesla BMS Reset", nullptr, nullptr, tesla_bms_reset_available},
-    {"TESLA_SOC_RESET", "Tesla SOC Reset", nullptr, nullptr, tesla_soc_reset_available}};
+    {"TESLA_SOC_RESET", "Tesla SOC Reset", nullptr, nullptr, tesla_soc_reset_available},
+    // Only published when the selected inverter supports it.
+    {"INVERTERRESET", "Inverter reset", nullptr, nullptr, inverter_reset_available},
+    {"STARTBALANCING", "Start balancing", nullptr, nullptr, supports_balancing_cmd},
+    {"STOPBALANCING", "Stop balancing", nullptr, nullptr, supports_balancing_cmd}};
 
 // All commands the emulator subscribes to. The matching topics are precomputed once in
 // init_mqtt() so that mqtt_message_received() does not rebuild temporary Strings on
@@ -456,8 +486,11 @@ enum ButtonCommand {
   BTN_STOP,
   BTN_TESLA_BMS_RESET,
   BTN_TESLA_SOC_RESET,
+  BTN_STARTBALANCING,
+  BTN_STOPBALANCING,
   BTN_SET_LIMITS,
   BTN_ESPNOW_RUN,
+  BTN_INVERTERRESET,
   BTN_SET_SCALESOC,
   BTN_RESET_DTC,
   BTN_SET_VOLTLIMITS,
@@ -468,9 +501,9 @@ enum ButtonCommand {
   BTN_COUNT
 };
 static const char* button_commands[BTN_COUNT] = {
-    "BMSRESET",          "PAUSE",           "RESUME",         "RESTART",    "STOP",
-    "TESLA_BMS_RESET",   "TESLA_SOC_RESET", "SET_LIMITS",     "ESPNOW_RUN", "SET_SCALESOC",
-    "RESET_DTC",         "SET_VOLTLIMITS",  "SET_SOCSCALING",
+    "BMSRESET",          "PAUSE",          "RESUME",         "RESTART",        "STOP",       "TESLA_BMS_RESET",
+    "TESLA_SOC_RESET",   "STARTBALANCING", "STOPBALANCING",  "SET_LIMITS",     "ESPNOW_RUN", "INVERTERRESET",
+    "SET_SCALESOC",      "RESET_DTC",      "SET_VOLTLIMITS", "SET_SOCSCALING",
 #ifndef SMALL_FLASH_DEVICE
     "SET_BMWI3_SOCHAVR",
 #endif  // SMALL_FLASH_DEVICE
@@ -832,6 +865,12 @@ static const char* button_discovery_icon(const char* command) {
     return "mdi:restart-alert";
   if (strcmp(command, "TESLA_SOC_RESET") == 0)
     return "mdi:battery-check-outline";
+  if (strcmp(command, "INVERTERRESET") == 0)
+    return "mdi:connection";
+  if (strcmp(command, "STARTBALANCING") == 0)
+    return "mdi:scale-balance";
+  if (strcmp(command, "STOPBALANCING") == 0)
+    return "mdi:stop-circle-outline";
   return nullptr;
 }
 
@@ -1309,8 +1348,9 @@ static bool publish_buttons_discovery(void) {
       JsonDocument& doc = shared_doc;
       for (int i = 0; i < sizeof(buttonConfigs) / sizeof(buttonConfigs[0]); i++) {
         const SensorConfig& config = buttonConfigs[i];
-        // Most buttons apply to every installation and carry no condition.
-        if (config.condition != nullptr && !config.condition(nullptr)) {
+        // Most buttons apply to every installation and carry no condition. The installation-level
+        // ones ignore the battery they are given.
+        if (config.condition != nullptr && !config.condition(battery)) {
           continue;
         }
         doc["name"] = config.name;
@@ -1399,6 +1439,24 @@ void mqtt_message_received(char* topic_raw, int topic_len, char* data, int data_
     setBatteryPause(true, false, EquipmentStop::STOP);
   }
 
+  // The Home Assistant button sends "PRESS", which uses the default time. A number as payload is the time in
+  // seconds the inverter sees no emulator. A retained copy would repeat the reset on every reconnect.
+  if (strcmp(topic, button_command_topics[BTN_INVERTERRESET].c_str()) == 0 && inverter_reset_available(nullptr)) {
+    if (retained) {
+      logging.println("MQTT: INVERTERRESET retained copy ignored, publish it without retain");
+    } else {
+      long offline_s = InverterProtocol::RESET_OFFLINE_DEFAULT_S;
+      if (data_len > 0 && isdigit((unsigned char)data[0])) {
+        char payload[8] = {0};
+        memcpy(payload, data, std::min((size_t)data_len, sizeof(payload) - 1));
+        offline_s = constrain(atol(payload), (long)InverterProtocol::RESET_OFFLINE_MIN_S,
+                              (long)InverterProtocol::RESET_OFFLINE_MAX_S);
+      }
+      logging.println("MQTT: Triggering inverter reset");
+      inverter->request_reset((uint16_t)offline_s);
+    }
+  }
+
   // Same routines as the Advanced page "BMS Reset" and "SOC Reset" buttons. If the battery
   // refuses (contactors closed, SOC outside the window, BMS blocks the reset), it raises its
   // usual event, which is also published over MQTT.
@@ -1411,6 +1469,23 @@ void mqtt_message_received(char* topic_raw, int topic_len, char* data, int data_
   if (strcmp(topic, button_command_topics[BTN_TESLA_SOC_RESET].c_str()) == 0) {
     if (tesla_software_reset(TeslaReset::SOC, true) > 0) {
       logging.println("MQTT: Triggering Tesla SOC reset");
+    }
+  }
+
+  if (strcmp(topic, button_command_topics[BTN_STARTBALANCING].c_str()) == 0) {
+    if (battery != nullptr && (battery->supports_balancing() || battery->supports_balancing_request())) {
+      logging.println("Triggering start balancing");
+      battery->initiate_balancing();
+    }
+  }
+
+  if (strcmp(topic, button_command_topics[BTN_STOPBALANCING].c_str()) == 0) {
+    if (mqtt_online_balancing_active(battery)) {
+      logging.println("Triggering stop online balancing");
+      mqtt_stop_online_balancing(battery);
+    } else if (battery != nullptr && (battery->supports_balancing() || battery->supports_balancing_request())) {
+      logging.println("Triggering stop balancing");
+      battery->end_balancing();
     }
   }
 
