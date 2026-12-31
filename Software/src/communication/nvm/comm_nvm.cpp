@@ -164,6 +164,7 @@ void init_stored_settings() {
   user_selected_inverter_contactor_mode = (inverter_contactor_mode_enum)settings.getUInt("INVICNT", 0);
   user_selected_inverter_deye_workaround = settings.getBool("DEYEBYD", false);
   user_selected_inverter_offgrid = settings.getBool("INVOFFGRID", false);
+  user_selected_kostal_usb_logging = settings.getBool("KOSTALLOGUSB", false);
   user_selected_inverter_long_CAN_timeout = settings.getBool("SLOWCANINV", false);
   user_selected_LEAF_interlock_mandatory = settings.getBool("INTERLOCKREQ", false);
   // Balancing strategy of each LEAF pack, stored as the two CHG_STA_RQ bits themselves. 11b is the

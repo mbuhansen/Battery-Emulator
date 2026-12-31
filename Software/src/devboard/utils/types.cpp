@@ -108,6 +108,7 @@ GPIOOPT3 user_selected_gpioopt3 = GPIOOPT3::DEFAULT_SMA_ENABLE_05;
 GPIOOPT4 user_selected_gpioopt4 = GPIOOPT4::DEFAULT_SD_CARD;
 #endif
 bool user_selected_inverter_offgrid = false;
+bool user_selected_kostal_usb_logging = false;
 #ifdef HW_STARK
 GPIOOPT5 user_selected_gpioopt5 = GPIOOPT5::DEFAULT_BMS_POWER_23;
 #endif

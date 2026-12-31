@@ -1292,6 +1292,10 @@ String raw_settings_processor(const String& var, BatteryEmulatorSettingsStore& s
     return String(settings.getUInt("INVBTYPE", 0));
   }
 
+  if (var == "KOSTALLOGUSB") {
+    return settings.getBool("KOSTALLOGUSB") ? "checked" : "";
+  }
+
   if (var == "INVOFFGRID") {
     return settings.getBool("INVOFFGRID") ? "checked" : "";
   }
@@ -2690,6 +2694,11 @@ String qnhck_zero_text(uint16_t zero_mV) {
         <select name='INVICNT'>
           %INVICNT%
         </select>
+        </div>
+
+        <div class="if-kostal">
+        <label>RS485 frame logging via USB serial: </label>
+        <input type='checkbox' name='KOSTALLOGUSB' value='on' %KOSTALLOGUSB% />
         </div>
 
         </div>

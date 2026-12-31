@@ -204,5 +204,6 @@ extern GPIOOPT6 user_selected_gpioopt6;
  * events engine is what consumes it; any inverter can be run offgrid, so it
  * describes the installation rather than a protocol capability. */
 extern bool user_selected_inverter_offgrid;
+extern bool user_selected_kostal_usb_logging;
 
 #endif

@@ -24,18 +24,35 @@ static void dbg_timestamp(void) {
   logging.printf(" ms] ");
 }
 
-static void dbg_frame(uint8_t* frame, int len, const char* prefix) {
-  dbg_timestamp();
-  logging.print(prefix);
-  logging.printf(": ");
-  for (uint8_t i = 0; i < len; i++) {
-    if (frame[i] < 0x10) {
-      logging.printf("0");
-    }
-    logging.print(frame[i], HEX);
-    logging.print(" ");
+// Prints a frame as sent on the bus to USB serial. Like the CAN logging, a line is only written when the TX buffer
+// has room for all of it, so a slow or missing USB host never delays the answer to the inverter.
+static void log_frame_usb(const uint8_t* frame, int len, const char* prefix) {
+  static constexpr int MAX_BYTES = 80;  // The longest known frame is 64
+  static uint32_t lines_dropped = 0;
+  if (!user_selected_kostal_usb_logging) {
+    return;
   }
-  logging.println("");
+  char line[MAX_BYTES * 3 + 64];
+  size_t size = 0;
+  if (lines_dropped > 0) {
+    size = snprintf(line, sizeof(line), "[%lu RS485 frames not printed]\r\n", (unsigned long)lines_dropped);
+  }
+  const unsigned long now = millis();
+  size += snprintf(line + size, sizeof(line) - size, "(%lu.%03lu) %s", now / 1000, now % 1000, prefix);
+  for (int i = 0; i < std::min(len, MAX_BYTES); i++) {
+    static const char HEX_DIGITS[] = "0123456789ABCDEF";
+    line[size++] = ' ';
+    line[size++] = HEX_DIGITS[frame[i] >> 4];
+    line[size++] = HEX_DIGITS[frame[i] & 0x0F];
+  }
+  line[size++] = '\r';
+  line[size++] = '\n';
+  if ((size_t)Serial.availableForWrite() < size) {
+    lines_dropped++;
+    return;
+  }
+  Serial.write((const uint8_t*)line, size);
+  lines_dropped = 0;
 }
 
 static void dbg_message(const char* msg) {
@@ -72,7 +89,7 @@ static void null_stuffer(uint8_t* lfc, int len) {
 }
 
 static void send_kostal(uint8_t* frame, int len) {
-  //dbg_frame(frame, len, "TX");
+  log_frame_usb(frame, len, "TX");
   Serial2.write(frame, len);
 }
 
@@ -349,8 +366,8 @@ void KostalInverterProtocol::receive()  // Runs as fast as possible to handle th
     if (RX_allow) {
       rx_index++;
       if (RS485_RXFRAME[rx_index - 1] == 0x00) {
+        log_frame_usb(RS485_RXFRAME, rx_index, "RX");
         if ((rx_index > 9) && register_content_ok) {
-          //dbg_frame(RS485_RXFRAME, 10, "RX");
           if (check_kostal_frame_crc(rx_index)) {
             incoming_message_counter = RS485_HEALTHY;
             if (!inverter_detected) {
@@ -440,6 +457,8 @@ void KostalInverterProtocol::receive()  // Runs as fast as possible to handle th
                 }
               }
             }
+          } else {
+            log_frame_usb(nullptr, 0, "RX CRC error");
           }
           rx_index = 0;
         }

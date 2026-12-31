@@ -2,6 +2,7 @@
 #include <HardwareSerial.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 
@@ -160,4 +161,38 @@ TEST_F(KostalReset, ARequestDuringAResetDoesNotExtendIt) {
   EXPECT_EQ(request(0x84a), 40u);
   run(20);
   EXPECT_EQ(request(0x44a), 64u);
+}
+
+TEST_F(KostalReset, UsbLogShowsTheFramesOnlyWhenEnabled) {
+  Serial.tx_buffer.clear();
+  EXPECT_EQ(request(0x44a), 64u);
+  EXPECT_EQ(Serial.tx_buffer, "");
+
+  user_selected_kostal_usb_logging = true;
+  EXPECT_EQ(request(0x44a), 64u);
+  std::string log = Serial.tx_buffer;
+  EXPECT_NE(log.find(") RX 09 62 FF 02 FF 29 4A 04 "), std::string::npos) << log;
+  EXPECT_NE(log.find(") TX "), std::string::npos) << log;
+  EXPECT_EQ(std::count(log.begin(), log.end(), '\n'), 2);
+  EXPECT_EQ(log.find("CRC"), std::string::npos);
+
+  // A full USB buffer costs log lines, never the answer
+  Serial.tx_buffer.clear();
+  Serial.tx_space = 0;
+  EXPECT_EQ(request(0x44a), 64u);
+  EXPECT_EQ(Serial.tx_buffer, "");
+  Serial.tx_space = 1024;
+  EXPECT_EQ(request(0x44a), 64u);
+  EXPECT_NE(Serial.tx_buffer.find("[2 RS485 frames not printed]"), std::string::npos);
+
+  // A damaged frame is shown and marked
+  Serial.tx_buffer.clear();
+  Serial2.rx_buffer = std::string("\x09\x62\xFF\x02\xFF\x29\x4A\x04\x55\x00", 10);
+  for (int i = 0; i < 20; i++) {
+    kostal.receive();
+  }
+  EXPECT_NE(Serial.tx_buffer.find("RX CRC error"), std::string::npos);
+
+  user_selected_kostal_usb_logging = false;
+  Serial.tx_buffer.clear();
 }
